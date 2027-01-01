@@ -2,6 +2,12 @@
 
 (in-package #:pg)
 
+(defun check-copy-column-list (ast)
+  "Check the declared list at execution. A query may repeat output labels."
+  (let ((names (getf ast :columns)))
+    (when (and names (/= (length names) (length (remove-duplicates names :test #'string=))))
+      (ereport "42701" "COPY column specified more than once"))))
+
 (defun copy-from-target (ast)
   "Resolve the target and explicit input order without starting COPY."
   (with-write-lock
@@ -12,6 +18,7 @@
                         (loop for column across columns
                               unless (pg-column-dropped-p column)
                                 collect (pg-column-attnum column)))))
+      (check-copy-column-list ast)
       (values table columns attnums))))
 
 (defun copy-input-row (columns attnums fields)
@@ -29,10 +36,7 @@ conversion. A missing field is detected only after its predecessors."
                          (coerce-dml-column-default column)
                          (coerce-dml-assignment-value value :text (pg-column-type column)
                                                       (pg-column-typmod column) t))))
-    (loop for column across columns for attnum from 1
-          unless (or (member attnum attnums) (pg-column-dropped-p column))
-            do (setf (aref row (1- attnum)) (coerce-dml-column-default column)))
-    row))
+    (fill-copy-defaults row columns attnums)))
 
 (defun plain-copy-input-row (bytes start end columns)
   "Try a complete row of decimal integers and unescaped text in table order.
@@ -67,8 +71,7 @@ for extra fields before converting the supplied values."
               start (1+ limit))))))
 
 (defun make-copy-input-reader (columns attnums &optional format)
-  "Return an owned row and, for conversions that can expand, the source
-fields needed for bounded indexed buffering."
+  "Return an owned row and the parsed fields when general decoding was needed."
   (let ((width (length attnums))
         (scratch (when (and format (eq (copy-format-kind format) :csv)) (make-payload)))
         (plain-p (and (not format) attnums (complete-insert-target-p attnums columns)
@@ -82,45 +85,93 @@ fields needed for bounded indexed buffering."
             (let ((fields (decode-copy-row bytes start end width format nil scratch)))
               (values (copy-input-row columns attnums fields) fields)))))))
 
-(defun copy-indexed-buffer-entry (row fields)
-  "Keep the validated row unless a short text field can expand far beyond
-the COPY byte limit. A numeric exponent can create a large bignum, even
-inside JSONB. Keep the original field list in those cases. Only complete
-targets reach the buffer, so repeating conversion cannot evaluate a
-default twice."
-  (loop for value across row
-        when (or (sql-jsonb-p value)
-                 (and (or (integerp value) (sql-decimal-p value))
-                      (> (integer-length (sql-numeric-coefficient value)) 256)))
-          return fields
-        finally (return row)))
+(defun map-copy-groups (produce prepare publish)
+  "Check constraints per row but defer index errors until CopyMultiInsertInfoIsFull.
+Text charges the source line length, binary has no line_buf bytes. Spool
+the converted rows so DEFAULT runs only once and a short numeric exponent,
+JSONB field or large binary group cannot accumulate without a work_mem limit."
+  (let ((bytes 0))
+    (with-query-spill-resource (spool make-compact-query-row-spool discard-query-row-spool)
+      (labels ((flush ()
+                 (when (plusp (query-row-spool-count spool))
+                   (query-row-spool-seal spool)
+                   (funcall publish spool)))
+               (save-row (row &optional (size 0))
+                 (query-row-spool-append spool (funcall prepare row (query-row-spool-count spool)))
+                 (incf bytes size)
+                 (when (or (= (query-row-spool-count spool) 1000) (>= bytes 65535))
+                   (flush)
+                   (discard-query-row-spool spool)
+                   (setf spool (make-compact-query-row-spool) bytes 0))))
+        (funcall produce #'save-row t)
+        (flush)))))
 
-(defun copy-indexed-rows (table node xid indexes attnums produce)
-  "Defer index errors until CopyMultiInsertInfoIsFull in copyfrom.c.
-Input conversion and NOT NULL checks can fail before that boundary.
-The INSERT publisher uses smaller batches and replays a pending prefix
-on conversion error, so feed it only completed groups of COPY rows."
-  (let ((columns (pg-class-columns table))
-        (rows nil) (count 0) (used 0) (bytes 0))
-    (labels ((flush ()
-               (when rows
-                 (incf count
-                       (call-with-inline-insert-batches
-                        table node xid indexes nil
-                        (lambda (emit)
-                          (dolist (entry (nreverse rows))
-                            (funcall emit (if (vectorp entry) entry
-                                              (copy-input-row columns attnums entry)))))))
-                 (setf rows nil used 0 bytes 0)))
-             (save-row (row size fields)
-               (check-not-null row columns)
-               (push (if fields (copy-indexed-buffer-entry row fields) row) rows)
-               (incf bytes size)
-               (when (or (>= (incf used) 1000) (>= bytes 65535))
-                 (flush))))
-      (funcall produce #'save-row t)
-      (flush))
+(defun copy-indexed-rows (table node xid indexes produce)
+  "The INSERT publisher may replay a pending prefix on a source error.
+Feed it only complete COPY groups, after per-row checks succeed."
+  (let ((columns (pg-class-columns table)) (count 0))
+    (flet ((prepare (row index)
+             (declare (ignore index))
+             (check-not-null row columns)
+             row)
+           (publish (spool)
+             (incf count
+                   (call-with-inline-insert-batches
+                    table node xid indexes nil
+                    (lambda (emit)
+                      (map-query-row-spool spool (lambda (row index)
+                                                   (declare (ignore index))
+                                                   (funcall emit row))))))))
+      (map-copy-groups produce #'prepare #'publish))
     count))
+
+(defun copy-checked-rows (table child-probes produce)
+  "Route and check each physical row before saving it. Keep partition
+handles outside the spill file. Volatile defaults, except nextval, need
+single-row insertion because they can observe previously inserted rows."
+  (let ((targets (when *partition-routing* (make-array 1000)))
+        (references nil)
+        (count 0))
+    (labels ((prepare (row index)
+               (multiple-value-bind (destination target physical) (checked-insert-target table row)
+                 (declare (ignore destination))
+                 (when targets (setf (svref targets index) target))
+                 physical))
+             (insert-row (physical index)
+               (let* ((target (and targets (svref targets index)))
+                      (destination (if target (partition-target-table target) table)))
+                 (multiple-value-bind (block off) (insert-dml-row destination physical nil)
+                   (when target (incf (partition-target-inserted target)))
+                   (when child-probes
+                     (let ((row (partition-parent-row (and target (partition-target-slots target)) physical))
+                           (tid (list block off (backend-command-id *backend*))))
+                       (setf references (nconc (lock-foreign-key-child-references table child-probes row tid)
+                                               references)))))
+                 (incf count))))
+      (if (loop for expression being the hash-values of *dml-column-defaults*
+                  thereis (analyzed-expression-volatile-p expression :except-nextval t))
+          (funcall produce (lambda (row) (insert-row (prepare row 0) 0)))
+          (map-copy-groups produce #'prepare
+                           (lambda (spool) (map-query-row-spool spool #'insert-row)))))
+    (check-foreign-key-child-references table references)
+    count))
+
+(defun validate-copy-binary-types (types from-p)
+  "Fail before entering COPY if a column has no binary receiver or sender."
+  (dolist (type types)
+    (when (member type '(:aclitem :aclitem-array))
+      (if from-p (report-missing-aclitem-binary-input) (report-missing-aclitem-binary-output)))
+    (unless (if from-p (extended-binary-format type) (extended-binary-output-format type))
+      (ereport "0A000" "unsupported binary COPY type ~a" type))))
+
+(defun produce-copy-text-rows (stream columns attnums format emit sized-p)
+  (let ((read-row (make-copy-input-reader columns attnums format)))
+    (map-copy-data-rows
+     stream format
+     (lambda (bytes start end)
+       (check-for-interrupts)
+       (let ((row (funcall read-row bytes start end)))
+         (if sized-p (funcall emit row (- end start)) (funcall emit row)))))))
 
 (defun exec-copy-from-body (stream ast)
   "Import COPY rows under one command and validate references before reporting success."
@@ -130,48 +181,35 @@ on conversion error, so feed it only completed groups of COPY rows."
                      (prepare-copy-format options
                                           (loop for n in attnums collect (pg-column-name (aref columns (1- n))))
                                           :from-p t :table table)))
+           (binary-p (and format (eq (copy-format-kind format) :binary)))
            (prepared (prepare-dml-column-defaults
                       (list :dml-type :insert :copy-from-p t :table table :columns columns :attnums attnums
                             :copy-defaults-p (getf options :default))
                       (list :type :insert)))
-           (references nil)
            (count 0))
       (call-with-dml-subqueries
        prepared
        (lambda (table node xid)
          (let ((child-probes (prepare-child-foreign-key-probes table)))
            (flet ((produce (emit &optional sized-p)
-                    (let ((read-row (make-copy-input-reader columns attnums format)))
-                      (map-copy-data-rows
-                       stream format
-                       (lambda (bytes start end)
-                         (check-for-interrupts)
-                         (multiple-value-bind (row fields) (funcall read-row bytes start end)
-                           (if sized-p (funcall emit row (- end start) fields) (funcall emit row)))))))
-                  (insert-row (row)
-                    (multiple-value-bind (destination target physical) (checked-insert-target table row)
-                      (multiple-value-bind (block off) (insert-dml-row destination physical nil)
-                        (when target (incf (partition-target-inserted target)))
-                        (when child-probes
-                          (setf references (nconc (lock-foreign-key-child-references
-                                                   table child-probes row (list block off (backend-command-id *backend*)))
-                                                  references)))))
-                    (incf count)))
-             (send-copy-response stream #\G (length attnums))
+                    (if binary-p
+                        (map-copy-binary-rows (lambda () (read-copy-in-frame stream)) columns attnums emit)
+                        (produce-copy-text-rows stream columns attnums format emit sized-p))))
+             (when binary-p
+               (validate-copy-binary-types (loop for n in attnums collect (pg-column-type (aref columns (1- n)))) t))
+             (send-copy-response stream #\G (length attnums) binary-p)
              ;; A complete row with no defaults or row effects can
              ;; use the INSERT publisher. It rechecks index readiness
              ;; under the writer leases before installing any tuples.
              (multiple-value-bind (eligible indexes)
-                 ;; Buffered fields may be converted twice. Never repeat a DEFAULT.
                  (when (and (not (getf options :default)) (null child-probes) (null *partition-routing*)
                             (every #'inline-batch-column-p columns))
                    (inline-heap-insert-target-p prepared table xid t))
                (cond ((and eligible (null indexes))
                       (setf count (call-with-inline-insert-batches table node xid nil nil #'produce :bulk-p t)))
                      ((and eligible (every #'btree-index-p indexes))
-                      (setf count (copy-indexed-rows table node xid indexes attnums #'produce)))
-                     (t (produce #'insert-row)))))
-           (check-foreign-key-child-references table references)
+                      (setf count (copy-indexed-rows table node xid indexes #'produce)))
+                     (t (setf count (copy-checked-rows table child-probes #'produce))))))
            (if *partition-routing*
                (note-partition-changes *partition-routing*)
                (note-maintenance-changes node count 0 0)))))
@@ -182,27 +220,34 @@ on conversion error, so feed it only completed groups of COPY rows."
     (call-with-maintenance-statement (lambda () (exec-copy-from-body stream ast)))))
 
 (defun copy-send-query-rows (stream plan relations targets format)
-  "Batch complete CopyData frames while keeping one frame per row.
-Encode separately so an error or notice cannot expose a partial field.
-Rows larger than the batch use the ordinary COPY writer."
-  (let ((buffer (make-array +select-data-row-buffer-size+ :element-type '(unsigned-byte 8)))
-        (output (make-payload)) (scratch nil)
-        (bare-p (and format (copy-bare-integers-p format)))
-        (count 0))
-    (when (and format (plusp (copy-format-header format)))
-      (copy-delimited-row (coerce (copy-format-names format) 'vector) targets output format t)
-      (copy-write-frame stream #\d output :flush nil))
+  "Batch only complete CopyData frames. Preserve per-row framing and
+drain the batch before a notice, an error or an oversized row."
+  (let* ((kind (when format (copy-format-kind format)))
+         (binary (when (eq kind :binary) (make-array (length targets) :initial-element 1)))
+         (json-p (eq kind :json))
+         (array-p (and json-p (copy-format-force-array-p format)))
+         (fields (when json-p (prepare-copy-json-fields targets)))
+         (bare-p (and format (copy-bare-integers-p format)))
+         ;; Binary COPY can pack large text and bytea directly up to the
+         ;; ordinary DataRow preflight cache limit.
+         (buffer (if binary
+                     (make-array +data-row-cache-limit+ :element-type '(unsigned-byte 8))
+                     (select-data-row-buffer)))
+         (*select-data-row-buffer-in-use-p* t)
+         (output (make-payload)) (scratch nil) (count 0))
+    (cond (array-p (copy-write-frame stream #\d #(91 10) :flush nil))
+          ((and format (plusp (copy-format-header format)))
+           (copy-delimited-row (coerce (copy-format-names format) 'vector) targets output format t)
+           (copy-write-frame stream #\d output :flush nil)))
     (with-frontend-frame-batch (stream buffer used drain)
-      (flet ((receive-text (page begin end)
-               ;; The page can leave the buffer pool before the row callback.
-               (setf scratch (index-key-buffer (- end begin) scratch))
-               (replace scratch page :start2 begin :end2 end))
-             (send-row (row)
-               (check-for-interrupts)
-               (if format
-                   (copy-delimited-row row targets output format nil bare-p)
-                   (copy-text-row row targets output))
-               (unless (backend-frontend-output-suppressed-p stream)
+      (labels ((receive-text (page begin end)
+                 ;; The page can leave the buffer pool before the row callback.
+                 (setf scratch (index-key-buffer (- end begin) scratch))
+                 (replace scratch page :start2 begin :end2 end))
+               (send-text (row)
+                 (cond (json-p (copy-json-row row fields output array-p (zerop count)))
+                       (format (copy-delimited-row row targets output format nil bare-p))
+                       (t (copy-text-row row targets output)))
                  (let ((size (+ 5 (length output))))
                    (when (and (plusp used) (> (+ used size) (length buffer)))
                      (drain nil))
@@ -214,8 +259,25 @@ Rows larger than the batch use the ordinary COPY writer."
                          (replace buffer (sb-ext:array-storage-vector output)
                                   :start1 (+ used 5) :end2 (length output))
                          (incf used size)))))
-               (incf count)))
-        (map-query-plan-rows plan relations #'send-row :borrow-row-values-p t :wire-text-receiver #'receive-text)))
+               (send-binary (row)
+                 (let* ((*select-result-formats* binary)
+                        (first (zerop count))
+                        (end (encode-copy-binary-frame row targets buffer used first)))
+                   (when (and (not end) (plusp used))
+                     (drain nil)
+                     (setf end (encode-copy-binary-frame row targets buffer 0 first)))
+                   (if end
+                       (setf used end)
+                       (send-preflighted-row stream row targets nil (if first +copy-binary-header+ #())))))
+               (send-row (row)
+                 (check-for-interrupts)
+                 (unless (backend-frontend-output-suppressed-p stream)
+                   (if binary (send-binary row) (send-text row)))
+                 (incf count)))
+        (map-query-plan-rows plan relations #'send-row :borrow-row-values-p t
+                                                       :wire-text-receiver (unless json-p #'receive-text))))
+    (cond (binary (send-copy-binary-trailer stream count))
+          (array-p (copy-write-frame stream #\d #(93 10) :flush nil)))
     count))
 
 (defun prepare-copy-output-format (ast targets)
@@ -242,8 +304,12 @@ Rows larger than the batch use the ordinary COPY writer."
                      for target in targets
                      when (member (first (getf target :expr)) '(:tableoid :whole-row))
                        do (ereport "42703" "column ~s does not exist" name))
-               (let ((format (prepare-copy-output-format ast targets)))
-                 (send-copy-response stream #\H (length targets))
+               (check-copy-column-list ast)
+               (let* ((format (prepare-copy-output-format ast targets))
+                      (kind (when format (copy-format-kind format))))
+                 (when (eq kind :binary)
+                   (validate-copy-binary-types (loop for target in targets collect (getf target :type)) nil))
+                 (send-copy-response stream #\H (if (eq kind :json) 1 (length targets)) (eq kind :binary))
                  (logical-test-failpoint
                   :after-copy-out-response
                   (let ((source (getf (getf ast :query) :from)))

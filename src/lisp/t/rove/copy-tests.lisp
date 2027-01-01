@@ -108,6 +108,97 @@
     (unit-check-property 'copy-header-skip-count :seed 3608)
   (unit-check-property 'copy-delimited-values-survive-roundtrip :seed 3609))
 
+(cl-spec:defproperty copy-binary-fragment-roundtrip
+    ((key (range integer -32768 32767)) (kind (range integer 0 2))
+                                        (step (range integer 1 43)) (size (range integer 0 130)))
+  (:about map-copy-binary-rows)
+  (:trials (:normal 240))
+  (let* ((type (svref #(:int2 :int4 :int8) kind))
+         (columns (copy-test-columns type size))
+         (text (make-string size :initial-element (char "a猫é🙂" (mod key 4))))
+         (targets (list '(:type :varchar) (list :type type)))
+         (*select-result-formats* #(1 1))
+         (frames nil) (rows nil)
+         (buffer (make-array 1024 :element-type '(unsigned-byte 8))))
+    (loop for value in (list text "" +null+) for first = t then nil
+          for end = (encode-copy-binary-frame (vector value key) targets buffer 0 first)
+          do (loop for i from 5 below end by step
+                   do (push (subseq buffer i (min end (+ i step))) frames)))
+    (push (u16-to-bytes #xffff) frames)
+    (let ((pending (reverse frames)))
+      (map-copy-binary-rows (lambda () (pop pending)) columns '(2 1)
+                            (lambda (row) (push row rows)))
+      (mapc (lambda (frame) (fill frame 0)) frames)
+      (and (null pending)
+           (equalp rows (list (vector key +null+) (vector key "") (vector key text)))))))
+
+(rove:deftest copy-binary-rows-own-fragmented-fields
+    (unit-check-property 'copy-binary-fragment-roundtrip :seed 3610))
+
+(cl-spec:defproperty copy-group-flush-boundaries
+    ((size (range integer 0 65535)) (n (range integer 1 11)))
+  (:about map-copy-groups)
+  (:trials (:normal 64))
+  (let ((seen nil) (checks 0) (first (if (zerop size) 1000 (min 1000 (ceiling 65535 size)))))
+    (map-copy-groups
+     (lambda (emit sized)
+       (assert sized)
+       (dotimes (i (+ first n)) (funcall emit (vector i) size)))
+     (lambda (row index)
+       (incf checks)
+       (assert (= index (mod (svref row 0) first)))
+       row)
+     (lambda (spool) (push (query-row-spool-count spool) seen)))
+    (and (= checks (+ first n))
+         (= (length seen) (ceiling checks first))
+         (= (first seen) (1+ (mod (1- checks) first)))
+         (every (lambda (count) (= count first)) (rest seen)))))
+
+(rove:deftest copy-flush-before-index-checks
+    (unit-check-property 'copy-group-flush-boundaries :seed 3611))
+
+(cl-spec:defproperty copy-json-matches-typed-record
+    ((key (range integer -32768 32767)) (n (range integer 0 220))
+                                        (code (range integer 1 159)) (array-p (member nil t)))
+  (:about copy-json-row)
+  (:trials (:normal 180))
+  (let* ((name (format nil "k~c\"猫" (code-char code)))
+         (columns (list (list name :int8) (list name :text) '("b" :bool)))
+         (targets (loop for (label type) in columns collect (list :name label :type type)))
+         (fields (prepare-copy-json-fields targets))
+         (text (make-string n :initial-element (code-char code)))
+         (output (make-payload)))
+    (loop for value in (list text "🙂\"雪\\" "" +null+) for first = t then nil
+          for values = (vector key value (oddp key))
+          for record = (make-sql-record :fields columns :values values)
+          for expected = (format nil "~a~a~%" (cond ((not array-p) "") (first " ") (t ","))
+                                 (sql-to-json record :record))
+          do (copy-json-row values fields output array-p first)
+          always (equalp output (string->bytes expected)))))
+
+(rove:deftest copy-json-preserves-field-semantics
+    (unit-check-property 'copy-json-matches-typed-record :seed 3612))
+
+(cl-spec:defproperty copy-csv-quotes-cannot-join-utf8
+    ((kind (range integer 0 2)) (offset (range integer 0 2))
+                                (code (range integer 0 127)) (quoted (member nil t)))
+  (:about copy-csv-quoted-field)
+  (:trials (:normal 160))
+  (let* ((value (string (code-char (+ (svref #(#x100 #x4E00 #x10000) kind) code))))
+         (utf8 (string->bytes value))
+         (at (1+ (mod offset (1- (length utf8)))))
+         (format (prepare-copy-format '(:format :csv) '("s"))))
+    (loop for quote in '(34 33)
+          for bytes = (make-array (+ (length utf8) 2) :element-type '(unsigned-byte 8)
+                                                      :initial-element quote)
+          do (setf (copy-format-quote format) quote (copy-format-escape format) quote)
+             (replace bytes utf8 :start1 (if quoted 1 0) :end2 at)
+             (replace bytes utf8 :start1 (+ at 2) :start2 at)
+          always (signals-sqlstate-p "22021" (decode-copy-csv-row bytes 0 (length bytes) 1 format)))))
+
+(rove:deftest copy-csv-rejects-split-scalars
+    (unit-check-property 'copy-csv-quotes-cannot-join-utf8 :seed 3613))
+
 (defun copy-test-messages (&rest messages)
   "Interpret a string as CopyData. A character or a pair specifies an
 explicit frontend message, so EOF and CopyDone remain distinct."
@@ -135,7 +226,8 @@ explicit frontend message, so EOF and CopyDone remain distinct."
       (rove:ok (signals-sqlstate-p "22P04" (copy-test-messages "\\." "junk" lf #\c)))
       (rove:ok (signals-sqlstate-p "22P04" (copy-test-messages "\\." #\c)))
       ;; After a marker, consume through CopyDone. CopyFail must still abort.
-      (rove:ok (signals-sqlstate-p "57014" (copy-test-messages "\\." lf #\f)))
+      (rove:ok (signals-sqlstate-p "57014" (copy-test-messages "\\." lf (cons #\f (string (code-char 0))))))
+      (rove:ok (signals-sqlstate-p "08P01" (copy-test-messages "\\." lf #\f)))
       (rove:ok (signals-sqlstate-p "08006" (copy-test-messages "a")))
       (rove:ok (signals-sqlstate-p "08006" (copy-test-messages "a" #\X)))
       (rove:ok (signals-sqlstate-p "08P01" (copy-test-messages '(#\c . "x"))))

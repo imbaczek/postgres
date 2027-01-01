@@ -9,8 +9,6 @@
          (table (unless query (parse-relation-reference p)))
          (columns (when (and table (match-punct p #\())
                     (with-parens (p :opening-consumed t) (parse-ident-list p)))))
-    (when (/= (length columns) (length (remove-duplicates columns :test #'string=)))
-      (ereport "42701" "COPY column specified more than once"))
     (let ((from-p (and table (match-kw p "from"))))
       (if from-p
           (unless (match-kw p "stdin") (ereport "0A000" "only COPY FROM STDIN is supported"))

@@ -521,6 +521,7 @@
                    (:file "exec_copy_wire")
                    (:file "exec_copy_in")
                    (:file "exec_copy_out")
+                   (:file "exec_copy_binary")
                    (:file "exec_copy")
                    (:file "exec_query_transaction")
                    (:file "exec_index_definition")

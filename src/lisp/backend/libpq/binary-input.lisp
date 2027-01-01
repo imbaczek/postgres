@@ -6,10 +6,12 @@
   "One-based element index while a binary array delegates to a scalar receiver.")
 
 (defun report-extended-binary-trailing-data (parameter-number)
-  (if *extended-binary-array-element-number*
-      (ereport "22P03" "improper binary format in array element ~d"
-               *extended-binary-array-element-number*)
-      (ereport "22P03" "incorrect binary data format in bind parameter ~d" parameter-number)))
+  (cond (*extended-binary-array-element-number*
+         (ereport "22P03" "improper binary format in array element ~d"
+                  *extended-binary-array-element-number*))
+        (parameter-number
+         (ereport "22P03" "incorrect binary data format in bind parameter ~d" parameter-number))
+        (t (ereport "22P03" "incorrect binary data format"))))
 
 (defun check-extended-binary-exact-length (actual expected parameter-number
                                            &optional (short-message "insufficient data left in message"))
@@ -245,7 +247,7 @@ with compact storage for ASCII input."
     text))
 
 (defun extended-binary-input (bytes type parameter-number &optional (start 0 borrowed-p) (end (length bytes)))
-  "Decode a checked binary parameter or a bounded span of a Bind or array message.
+  "Decode a binary Bind, COPY (no parameter number) or array field.
 A supplied span is borrowed. Standalone fields read from the spool already
 own their storage, so bytea can retain the complete field in that case."
   (declare (type fixnum start end))
@@ -269,7 +271,7 @@ own their storage, so bytea can retain the complete field in that case."
        (if (eq type :char) (aref bytes start) (not (zerop (aref bytes start)))))
       (:void
        (unless (zerop size)
-         (ereport "22P03" "incorrect binary data format in bind parameter ~d" parameter-number))
+         (report-extended-binary-trailing-data parameter-number))
        0)
       (:uuid
        (check-extended-binary-exact-length size +sql-uuid-size+ parameter-number)

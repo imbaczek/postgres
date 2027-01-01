@@ -145,7 +145,10 @@
       (rove:ok (string= "child" (sql-relation-name-name table)))
       (rove:ok (equal '("b" "a") (getf ast :columns))))
   (rove:ok (eq :copy-to (getf (first (parse-statements "COPY (SELECT 1) TO STDOUT")) :type)))
-  (rove:ok (rove:signals (parse-statements "COPY child (a,a) FROM STDIN") 'pg-error)))
+  ;; CopyGetAttnums checks duplicates during execution, after Parse and Bind.
+  (let ((ast (first (parse-statements "COPY child (a,a) FROM STDIN"))))
+    (rove:ok (equal '("a" "a") (getf ast :columns)))
+    (rove:ok (signals-sqlstate-p "42701" (check-copy-column-list ast)))))
 
 (rove:deftest referenced-key-locks-share-wait-and-cancel
     (let* ((child (make-backend :xid 991001))

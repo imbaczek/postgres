@@ -55,7 +55,9 @@
                   (if (sql-array-p item)
                       (array-value item :int2)
                       (map 'vector (lambda (number) (scalar number :int2)) item)))
-                 ((member scalar-type '(:bytea :oid :oid8 :xid :char :bit :time :timetz :interval :pg-lsn :inet))
+                 ((member scalar-type '(:bytea :oid :oid8 :xid :xid8 :char :bit :varbit :time :timetz :interval
+                                        :pg-lsn :inet :uuid :regtype :regclass :regnamespace :regcollation
+                                        :regproc :regprocedure :regoperator))
                   (value->text item scalar-type))
                  ((eq scalar-type :json) (sql-jsonb-value (sql-jsonb-input item)))
                  ((eq scalar-type :jsonb) (sql-jsonb-value item))

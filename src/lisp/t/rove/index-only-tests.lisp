@@ -595,17 +595,31 @@ heap encoder, including escaped bytea keys and inherited compression."
                                 always (index-only-compression-threshold-p kind n)))))
 
 (rove:deftest index-only-copy-buffer-size
-    (let* ((columns (pg-class-columns (index-only-test-table :int4 :numeric)))
-           (fields '("23" "1e131071"))
-           (row (copy-input-row columns '(1 2) fields))
-           (small (vector 23 (make-sql-decimal 125 2))))
-      (rove:ok (> (integer-length (sql-numeric-coefficient (svref row 1))) 400000))
-      (rove:ok (eq fields (copy-indexed-buffer-entry row fields)))
-      (rove:ok (eq small (copy-indexed-buffer-entry small '("23" "1.25")))))
-  (let* ((columns (pg-class-columns (index-only-test-table :jsonb)))
-         (fields '("[1e2048]"))
-         (row (copy-input-row columns '(1) fields)))
-    (rove:ok (eq fields (copy-indexed-buffer-entry row fields)))))
+    ;; Charge the expanded value even when an exponent occupies only a few
+    ;; bytes on the wire. Publication must see exactly one unmodified row.
+    (let ((*backend* nil) (*query-work-memory-bytes* 512)
+                          (*query-temp-directory* (uiop:temporary-directory)))
+      (with-query-temp-files ()
+                             (dolist (test '((:numeric "1e131071" t) (:numeric "1.25" nil) (:jsonb "[1e2048]" t)))
+                               (destructuring-bind (type field spill-p) test
+                                 (let* ((columns (pg-class-columns (index-only-test-table type)))
+                                        (row (copy-input-row columns '(1) (list field)))
+                                        (seen 0) (path nil))
+                                   (map-copy-groups
+                                    (lambda (emit sized)
+                                      (rove:ok sized)
+                                      (funcall emit row (length field)))
+                                    (lambda (record index) (declare (ignore index)) record)
+                                    (lambda (spool)
+                                      (setf path (query-row-spool-pathname spool))
+                                      (rove:ok (eq spill-p (not (null path))))
+                                      (map-query-row-spool spool
+                                                           (lambda (record index)
+                                                             (rove:ok (zerop index))
+                                                             (rove:ok (equalp record row))
+                                                             (incf seen)))))
+                                   (rove:ok (= seen 1))
+                                   (when path (rove:ok (not (probe-file path))))))))))
 
 (defun index-only-numeric-prefix-p (prefix zeros scale delta)
   "Keep a nontrivial common prefix. Reverse the trailing column's order

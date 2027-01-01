@@ -478,9 +478,7 @@ so arena-backed objects cannot outlive that call."
                       (json-aggregate-transition-spool state)))))
     (unwind-protect
          (when spool
-           (close-query-row-spool spool)
-           (when (query-row-spool-pathname spool)
-             (delete-query-temp-file (query-row-spool-pathname spool))))
+           (discard-query-row-spool spool))
       (when (ordered-aggregate-transition-p state)
         (let ((buffer (ordered-aggregate-transition-buffer state)))
           (when buffer

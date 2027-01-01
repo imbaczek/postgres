@@ -61,10 +61,7 @@ Repeated calls have no effect."
           (unwind-protect
                (close-sql-iterator (query-replay-store-producer store))
             (unwind-protect
-                 (progn
-                   (close-query-row-spool spool)
-                   (when (query-row-spool-pathname spool)
-                     (delete-query-temp-file (query-row-spool-pathname spool))))
+                 (discard-query-row-spool spool)
               (setf (query-row-spool-rows spool) nil
                     (query-replay-store-memory-rows store) nil
                     (query-replay-store-fetch-entry store) nil

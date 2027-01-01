@@ -1,11 +1,23 @@
 """Client COPY options, exact frames, split input and rollback against the C server."""
 
+from struct import pack
+
 from binary_values import frame
 from returning_portals import bind, cycle, describe, execute, parse
 from subqueries import paired_statement as paired
 
 
-def transfer(peer, sql, data=b"", *, step=0, fail=False):
+HEADER = b"PGCOPY\n\xff\r\n\0" + bytes(8)
+TRAILER = b"\xff\xff"
+
+
+def binary_row(*fields):
+    return pack("!h", len(fields)) + b"".join(
+        pack("!i", -1) if field is None else pack("!i", len(field)) + field
+        for field in fields)
+
+
+def transfer(peer, sql, data=b"", *, step=0, fail=None):
     """Reply only after CopyInResponse. Preserve CopyData boundaries for comparison."""
     peer.socket.sendall(frame(b"Q", sql.encode() + b"\0"))
     result = []
@@ -14,9 +26,10 @@ def transfer(peer, sql, data=b"", *, step=0, fail=False):
         if kind == b"G":
             size = step or len(data) or 1
             payload = b"".join(frame(b"d", data[i:i+size]) for i in range(0, len(data), size))
-            peer.socket.sendall(payload + (frame(b"f", b"stop\0") if fail else frame(b"c", b"")))
+            peer.socket.sendall(payload + (frame(b"f", fail) if fail is not None else frame(b"c", b"")))
         if kind == b"E":
-            body = peer.error_fields(body)["C"]
+            fields = peer.error_fields(body)
+            body = (fields["C"], fields["M"]) if fail is not None else fields["C"]
         result.append((kind, body))
         if kind == b"Z":
             return result
@@ -83,6 +96,13 @@ def check_imports(peers):
     compare(peers, "COPY import_copy(id,t) FROM STDIN (FORMAT csv, HEADER, FORCE_NULL *)",
             b'id,t\n10,""\n', step=1)
     compare(peers, "COPY import_copy (id) FROM STDIN (HEADER MATCH)", b'id', step=1)
+    # Removing a quote or decoding an escape must not repair broken UTF-8.
+    for mode, data in (("text", b"\\xC3\xa9"), ("text", b"\xc3\\251"),
+                       ("csv", b'\xc3""\xa9'), ("csv", b'"\xc3"\xa9')):
+        compare(peers, f"COPY import_copy(s) FROM STDIN (FORMAT {mode})",
+                data + b"\n", error="22021", step=1)
+    compare(peers, "COPY import_copy FROM STDIN", b"11\tpending\ty\n\\.\n",
+            fail=b"abort\0", error=("57014", "COPY from stdin failed: abort"))
     paired(peers, "BEGIN")
     for data, marker, value in ((b"abc\\", "", "abc"), (b"\\N\\", "", None),
                                 (b"X\\", " (NULL 'X')", None), (b"\\", "", "")):
@@ -144,7 +164,13 @@ def check_errors(peers):
             ("DEFAULT 'X'", b'11,ok,X\n', "22P04")):
         compare(peers, "COPY import_copy FROM STDIN (FORMAT csv," + option + ")",
                 data, error=state, step=1)
-    compare(peers, "COPY import_copy FROM STDIN CSV", b"11,pending,y\n", fail=True, error="57014")
+    for reason, error in (
+            ("stop 猫\0".encode(), ("57014", "COPY from stdin failed: stop 猫")),
+            (b"why\0extra", ("57014", "COPY from stdin failed: why")),
+            (b"unterminated", ("08P01", "invalid string in message")),
+            (b"", ("08P01", "invalid string in message")),
+            (b"\xff\0", ("22021", 'invalid byte sequence for encoding "UTF8": 0xff'))):
+        compare(peers, "COPY import_copy FROM STDIN CSV", b"11,pending,y\n", fail=reason, error=error)
     paired(peers, "BEGIN")
     paired(peers, "SAVEPOINT cp")
     compare(peers, "COPY import_copy FROM STDIN CSV", b'11,ok,x\nbad,x,y\n', error="22P02")
@@ -157,9 +183,14 @@ def check_extended(peers):
     query = "COPY (SELECT id,s FROM import_copy WHERE id<3 ORDER BY id) TO STDOUT CSV HEADER"
     for sql, types, args, data, error in (
             (query, (), [], None, None),
+            ("COPY export_copy TO STDOUT WITH (FORMAT binary)", (), [], None, None),
+            ("COPY export_copy TO STDOUT WITH (FORMAT json, FORCE_ARRAY)", (), [], None, None),
+            ("COPY import_copy FROM STDIN BINARY", (), [], HEADER + TRAILER, None),
             ("COPY import_copy FROM STDIN (FORMAT csv)", (), [], b'44,ext,ok\n', None),
             ("COPY import_copy TO STDOUT (FORMAT thing)", (), [], None, "22023"),
             ("COPY missing_import FROM STDIN", (), [], None, "42P01"),
+            ("COPY import_copy(id,id) FROM STDIN", (), [], None, "42701"),
+            ("COPY import_copy(id,id) TO STDOUT", (), [], None, "42701"),
             ("COPY (SELECT $1::int) TO STDOUT", (23,), [b'2'], None, "42P02"),
             ("COPY (SELECT $1) TO STDOUT", (), [b'2'], None, "08P01")):
         requests = [parse(sql, types), describe(b"S"), bind([], args), describe(b"P"), execute()]
@@ -178,16 +209,135 @@ def check_extended(peers):
     assert paired(peers, "SELECT s,t FROM import_copy WHERE id=44") == [["ext", "ok"]]
 
 
+def check_binary_and_json(peers):
+    paired(peers, "SET TIME ZONE 'UTC'")
+    paired(peers, """CREATE TABLE copy_codec(
+           id int primary key, big bigint, u uuid, ts timestamptz, fee numeric(14,3),
+           flags boolean, s text, limited varchar(7), binaryval bytea, jsonval jsonb,
+           v int[], d date, ft float8, fm float4, iv interval, jb json)""")
+    paired(peers, """INSERT INTO copy_codec VALUES
+           (7,-123456789012345,'11111111-2222-3333-4444-555555555555',
+            '2021-08-03 22:05:04.12345+00',-15.93,true,'🐦,é','ab','\\x00ff',
+            '{"z":"1", "a":[true,null]}',ARRAY[1,NULL,3],'2001-09-10','Infinity',
+            -1.25,interval '1 day 1 minute','[1, 2]'),
+           (8,NULL,NULL,NULL,NULL,false,'',NULL,NULL,NULL,NULL,NULL,5.25,NULL,NULL,NULL)""")
+    sql = "COPY copy_codec TO STDOUT (FORMAT binary)"
+    first, second, trailer = compare(peers, sql)
+    assert first.startswith(HEADER) and trailer == TRAILER
+    paired(peers, "TRUNCATE copy_codec")
+    compare(peers, "COPY BINARY copy_codec FROM STDIN", first + second + trailer, step=1)
+    assert compare(peers, sql) == [first, second, trailer]
+    empty = "COPY (SELECT id,s FROM copy_codec WHERE false) TO STDOUT "
+    assert compare(peers, empty + "BINARY") == [HEADER + TRAILER]
+    assert compare(peers, empty + "(FORMAT JSON, FORCE_ARRAY)") == [b"[\n", b"]\n"]
+    for mode in ("FORMAT JSON", "FORMAT JSON, FORCE_ARRAY"):
+        for source in ("copy_codec", "export_copy", "(SELECT 1 AS a,2 AS a)"):
+            compare(peers, f"COPY {source} TO STDOUT ({mode})")
+    compare(peers, "COPY copy_codec FROM STDIN (FORMAT JSON)", error="22023")
+    paired(peers, "RESET timezone")
+
+
+def check_binary_input(peers):
+    paired(peers, "CREATE TABLE copy_load(id int, s text DEFAULT 'def', t varchar(3))")
+    sql = "COPY copy_load(id) FROM STDIN (FORMAT binary)"
+    row = binary_row(pack("!i", 42))
+    for data in (HEADER, HEADER + b"\x00", HEADER + row, HEADER + row + TRAILER,
+                 HEADER[:11] + pack("!ii", 65535, 3) + b"ext" + row + TRAILER):
+        compare(peers, sql, data, step=1)
+    for data, state in (
+            (b"", "22P04"), (b"x" + HEADER[1:], "22P04"),
+            (HEADER[:11] + pack("!ii", 65536, 0), "22P04"),
+            (HEADER[:-4] + pack("!i", -1), "22P04"),
+            (HEADER[:-4] + pack("!i", 4) + b"x", "22P04"),
+            (HEADER + row + TRAILER + b"x", "22P04"),
+            (HEADER + row + row[:-1], "22P04"),
+            (HEADER + b"\0\1\0\0\0", "22P04"),
+            (HEADER + binary_row(None, None), "22P04"),
+            (HEADER + pack("!hi", 1, -2), "22P04"),
+            (HEADER + binary_row(b"abc"), "08P01"),
+            (HEADER + binary_row(b"abcde"), "22P03")):
+        compare(peers, sql, data, step=1, error=state)
+    compare(peers, sql, HEADER + row + TRAILER, fail=b"abort\0",
+            error=("57014", "COPY from stdin failed: abort"))
+    assert paired(peers, "SELECT count(*) FROM copy_load WHERE id=42 AND s='def'") == [["3"]]
+    sql = "COPY copy_load(t,id) FROM STDIN BINARY"
+    for value, error in ((b"abc ", None), (b"abcd", "22001"), (b"\x00", "22021"), (b"\xff", "22021")):
+        compare(peers, sql, HEADER + binary_row(value, None) + TRAILER, step=2, error=error)
+    assert paired(peers, "SELECT t FROM copy_load WHERE id IS NULL") == [["abc"]]
+    # A zero-column table still consumes one header and every remaining blank line.
+    for name in ("id", "s", "t"):
+        paired(peers, f"ALTER TABLE copy_load DROP COLUMN {name}")
+    for fmt in ("text", "csv"):
+        for data in (b"", b"\n\n"):
+            compare(peers, f"COPY copy_load FROM STDIN (FORMAT {fmt}, HEADER MATCH)", data)
+    assert paired(peers, "SELECT count(*) FROM copy_load") == [["6"]]
+
+
+def check_binary_batches(peers):
+    paired(peers, "CREATE TABLE copy_batch(id int PRIMARY KEY, b bytea, s text)")
+    paired(peers, "SET work_mem = '64kB'")
+    sql = "COPY copy_batch FROM STDIN BINARY"
+    # The binary path does not charge line_buf bytes in CopyMultiInsertInfoStore.
+    # Under work_mem pressure, conversion still precedes the buffered index error.
+    rows = [binary_row(pack("!i", i), b"\x80\xff"*128, "🐦,é".encode()*40)
+            for i in range(1100)]
+    for count, state in ((999, "22P04"), (1000, "23505")):
+        data = HEADER + rows[1] + b"".join(rows[1:count]) + b"\0\1"
+        compare(peers, sql, data, step=65000, error=state)
+    wide = bytes(range(256)) * 512
+    data = (HEADER + binary_row(pack("!i", -1), wide, b"") + b"".join(rows)
+            + binary_row(pack("!i", 1100), wide, b"") + TRAILER)
+    compare(peers, sql, data, step=65000)
+    frames = compare(peers, "COPY (SELECT * FROM copy_batch ORDER BY id) TO STDOUT BINARY")
+    assert b"".join(frames) == data
+    paired(peers, "RESET work_mem")
+
+
+def check_index_errors(peers):
+    paired(peers, "CREATE SEQUENCE copy_serial")
+    paired(peers, """CREATE TABLE copy_constraints(
+           id int PRIMARY KEY CHECK (id>0), label text DEFAULT 'x',
+           n bigint DEFAULT nextval('copy_serial'))""")
+    paired(peers, "INSERT INTO copy_constraints(id) VALUES(1)")
+    sql = "COPY copy_constraints(id) FROM STDIN"
+    compare(peers, sql, b"1\nbad\n", error="22P02")
+    compare(peers, sql + " CSV", b"1\n-1\n", error="23514")
+    compare(peers, sql + " BINARY", HEADER + binary_row(pack("!i", 1)) + binary_row(b"x"),
+            error="08P01")
+    compare(peers, sql, b"2\n3\n")
+    # Aborted COPY still consumes sequence defaults exactly once per converted row.
+    assert paired(peers, "SELECT id,label,n FROM copy_constraints ORDER BY id") == [
+        ["1", "x", "1"], ["2", "x", "6"], ["3", "x", "7"]]
+    paired(peers, "ALTER TABLE copy_constraints ALTER COLUMN n SET DEFAULT currval('copy_serial')")
+    compare(peers, sql, b"1\nbad\n", error="23505")
+    paired(peers, """CREATE TABLE copy_ranges(k bigint PRIMARY KEY, label text DEFAULT 'abc')
+                     PARTITION BY RANGE(k)""")
+    paired(peers, "CREATE TABLE copy_leaf(label text, k bigint NOT NULL)")
+    paired(peers, "ALTER TABLE copy_ranges ATTACH PARTITION copy_leaf FOR VALUES FROM(0) TO(50)")
+    sql = "COPY copy_ranges(k) FROM STDIN CSV"
+    compare(peers, sql, b"1\n2\n")
+    compare(peers, sql, b"1\ninvalid\n", error="22P02")
+    compare(peers, sql, b"1\n50\n", error="23514")
+    compare(peers, sql, b"1\n3\n", error="23505")
+    assert paired(peers, "SELECT * FROM copy_leaf ORDER BY k") == [["abc", "1"], ["abc", "2"]]
+
+
 def check(peers):
     check_exports(peers)
     check_imports(peers)
     check_defaults(peers)
     check_errors(peers)
     check_extended(peers)
-    print("dml: COPY options, exact frames, split input and atomic failure PASS", flush=True)
+    check_binary_and_json(peers)
+    check_binary_input(peers)
+    check_binary_batches(peers)
+    check_index_errors(peers)
+    print("dml: text, CSV, binary and JSON COPY frames, split input and atomic failure PASS", flush=True)
 
 
 def check_restart(peers):
     assert paired(peers, "SELECT count(*) FROM import_copy") == [["11"]]
     assert paired(peers, "SELECT s,t FROM import_copy WHERE id=4") == [["a!b#c\nd", "#"]]
     assert paired(peers, "SELECT count(*) FROM copy_defaults") == [["4"]]
+    assert paired(peers, "SELECT count(*) FROM copy_batch") == [["1102"]]
+    compare(peers, "COPY (SELECT * FROM copy_codec ORDER BY id) TO STDOUT BINARY")

@@ -2,6 +2,14 @@
 
 (in-package #:pg)
 
+(defun fill-copy-defaults (row columns attnums)
+  "Evaluate omitted columns only after all supplied fields converted."
+  (unless (= (length columns) (length attnums))
+    (loop for column across columns for attnum from 1
+          unless (or (member attnum attnums) (pg-column-dropped-p column))
+            do (setf (aref row (1- attnum)) (coerce-dml-column-default column))))
+  row)
+
 (defun check-copy-raw-input (bytes start end)
   "C verifies raw input before unescaping or raising structural errors.
 Ordinary fields already pass through the UTF-8 decoder."
@@ -37,6 +45,8 @@ Check for an absent column default before attempting any type conversions."
   (unless escapes-p (return-from decode-copy-text-field (copy-field-string bytes start end)))
   (when (and (not format) (= (- end start) 2) (= (aref bytes start) 92) (= (aref bytes (1+ start)) 78))
     (return-from decode-copy-text-field +null+))
+  ;; An octal or hex escape must not complete a broken UTF-8 sequence.
+  (check-copy-raw-input bytes start end)
   (let ((output (make-array (- end start) :element-type '(unsigned-byte 8) :fill-pointer 0)))
     (labels ((digit (byte radix)
                (digit-char-p (code-char byte) radix))
@@ -119,6 +129,11 @@ Return the index of the unquoted delimiter or END."
                     (setf (aref out used) (aref bytes (incf i)))
                     (incf used))
                    ((= byte quote)
+                    ;; Removing an ASCII quote can repair bad UTF-8 only
+                    ;; when a continuation byte immediately follows it.
+                    ;; Escaped quotes retain an ASCII byte in the output.
+                    (when (and (< (1+ i) end) (<= #x80 (aref bytes (1+ i)) #xbf))
+                      (ereport "22021" "invalid UTF-8 in COPY field"))
                     (setf in-quote-p (not in-quote-p)))
                    (t
                     (setf (aref out used) byte)
@@ -258,9 +273,11 @@ partial row across frames, including a CR until the next byte disambiguates CRLF
                                      (consume-line bytes start i :lf)
                                      (setf start (1+ i)))))))
                  (unless end-marker-p (buffer-span bytes start (length bytes))))))
-      (let ((tail (map-copy-in-frames stream #'consume-frame)))
-        (when (or pending-cr-p (plusp (length line)))
-          (consume-line tail 0 0 (when pending-cr-p :cr)))))))
+      ;; Read through CopyDone, even after a text end marker. CopyFail
+      ;; and EOF must abort without releasing a pending last row.
+      (loop for frame = (read-copy-in-frame stream) while frame do (consume-frame frame))
+      (when (or pending-cr-p (plusp (length line)))
+        (consume-line (sb-ext:array-storage-vector line) 0 0 (when pending-cr-p :cr))))))
 
 (defun map-copy-data-rows (stream format function)
   "Skip complete logical rows. MATCH checks names in transfer order even at EOF."
@@ -279,4 +296,6 @@ partial row across frames, including a CR until the next byte disambiguates CRLF
                         (decf skip))
                        (t (funcall function bytes start end)))))
           (map-copy-in-text-rows stream #'read-row format)
-          (when (eq skip :match) (ereport "22P04" "empty input for HEADER MATCH"))))))
+          ;; At EOF C still matches an empty header against zero columns.
+          (when (and (eq skip :match) (copy-format-names format))
+            (ereport "22P04" "empty input for HEADER MATCH"))))))

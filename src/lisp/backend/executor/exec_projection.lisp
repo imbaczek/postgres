@@ -93,9 +93,7 @@ with a second argument of T. Only in-memory retention requires copying it."
       (unless complete
         (cond (store (close-query-replay-store store))
               (spool
-               (unwind-protect (close-query-row-spool spool)
-                 (when (query-row-spool-pathname spool)
-                   (delete-query-temp-file (query-row-spool-pathname spool))))))))))
+               (discard-query-row-spool spool)))))))
 
 (defun make-integer-series-iterator (start finish &optional (step 1))
   "Stream the inclusive integer range with PostgreSQL's NULL and step behavior."

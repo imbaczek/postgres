@@ -70,22 +70,16 @@ Drain before any other message to this stream and even on a later row error."
            (unwind-protect (progn ,@body)
              (when (plusp ,used) (,drain nil))))))))
 
-(defun send-select-data-row (stream values targets &optional (flush-p t) frame-buffer)
-  "Preflight every field, then write a DataRow.
-FRAME-BUFFER, when supplied, is reusable scratch for small frames.
-Small encoded frames may stay in the stream buffer when FLUSH-P is false.
-Large fields are emitted in chunks and checked against their preflight values.
-Close the stream on a failed write, since a partial frame cannot be retried."
-  (check-select-data-row-layout values (length targets))
-  (when frame-buffer
-    (let ((end (encode-small-select-data-row values targets frame-buffer)))
-      (when end
-        (write-frontend-frame-buffer stream frame-buffer end flush-p)
-        (return-from send-select-data-row (values)))))
+(defun send-preflighted-row (stream values targets flush-p &optional copy-prefix)
+  "Preflight every field before sending a DataRow or a binary COPY row.
+For COPY the prefix contains the file header on the first row and zero
+bytes thereafter. Keep one final byte private until all checks succeed."
   (multiple-value-bind (fields size encoded-p)
       (preflight-select-data-row values targets)
+    (when (> (+ size (length copy-prefix)) #x7fffffff)
+      (ereport "54000" "COPY frame exceeds the size limit"))
     (let ((complete nil) (last-byte nil)
-                         (frame (and encoded-p (make-select-data-row-frame size fields))))
+                         (frame (and (not copy-prefix) encoded-p (make-select-data-row-frame size fields))))
       (labels ((emit (octets)
                  (when (plusp (length octets))
                    (with-select-frontend-write (stream)
@@ -100,8 +94,9 @@ Close the stream on a failed write, since a partial frame cannot be retried."
                      (with-select-frontend-write (stream)
                        (write-sequence frame stream))
                      (progn
-                       (emit (vector (char-code #\D)))
-                       (emit (u32-to-bytes size))
+                       (emit (vector (char-code (if copy-prefix #\d #\D))))
+                       (emit (u32-to-bytes (+ size (length copy-prefix))))
+                       (when copy-prefix (emit copy-prefix))
                        (emit (u16-to-bytes (length targets)))
                        (loop for field across fields do (emit-data-row-field field #'emit))
                        (unless last-byte (error "empty DataRow frame"))
@@ -113,6 +108,20 @@ Close the stream on a failed write, since a partial frame cannot be retried."
                  (setf complete t))
             (unless complete (ignore-errors (close stream :abort t))))))))
   (values))
+
+(defun send-select-data-row (stream values targets &optional (flush-p t) frame-buffer)
+  "Preflight every field, then write a DataRow.
+FRAME-BUFFER, when supplied, is reusable scratch for small frames.
+Small encoded frames may stay in the stream buffer when FLUSH-P is false.
+Large fields are emitted in chunks and checked against their preflight values.
+Close the stream on a failed write, since a partial frame cannot be retried."
+  (check-select-data-row-layout values (length targets))
+  (when frame-buffer
+    (let ((end (encode-small-select-data-row values targets frame-buffer)))
+      (when end
+        (write-frontend-frame-buffer stream frame-buffer end flush-p)
+        (return-from send-select-data-row (values)))))
+  (send-preflighted-row stream values targets flush-p))
 
 (defun send-select-row (stream row targets &optional (flush-p t) frame-buffer)
   (send-select-data-row stream (car row) targets flush-p frame-buffer))

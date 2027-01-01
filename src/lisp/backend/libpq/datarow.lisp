@@ -271,7 +271,8 @@ Return NIL when a field needs the streaming encoder or the frame cannot fit."
                             (setf position end)))
                         (emit-string (string)
                           (let ((end (try-copy-utf8-string-to-octets string buffer position limit)))
-                            (if end (setf position end) (emit (string->bytes string))))))
+                            (unless end (return-from encode-small-select-data-row nil))
+                            (setf position end))))
                  (cond
                    ((eq value +null+))
                    ((eq type :jsonb)
@@ -294,7 +295,7 @@ Return NIL when a field needs the streaming encoder or the frame cannot fit."
                       (if end
                           (setf position end)
                           (let ((writer (select-row-field-writer value type)))
-                            (cond ((and (stringp writer) (<= (length writer) +small-data-row-string-limit+))
+                            (cond ((stringp writer)
                                    (emit-string writer))
                                   ((typep writer '(vector (unsigned-byte 8)))
                                    (emit writer))

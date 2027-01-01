@@ -14,10 +14,10 @@ Escape control bytes, delimiters and backslashes, preserving all other bytes unc
                (when (or escaped (= code delimiter)) (payload-push-byte output 92))
                (payload-push-byte output (or escaped code)))))
 
-(defun try-store-copy-field (value type output)
+(defun try-store-copy-field (value type output &optional json-p)
   "Use the DataRow encoders when the current COPY buffer has space.
-DataRow text needs no quoting. COPY must check the encoded span before
-publishing it, falling back to COPY-TEXT-FIELD for escapes and NUL."
+Before publishing text, check whether the format needs escaping. JSON
+quotes are the caller's responsibility."
   (let* ((buffer (sb-ext:array-storage-vector output))
          (start (fill-pointer output))
          (limit (length buffer)))
@@ -38,10 +38,13 @@ publishing it, falling back to COPY-TEXT-FIELD for escapes and NUL."
                          (replace buffer value :start1 start)
                          (+ start (length value))))))
          (when (and end
-                    ;; The escape cases in COPY-TEXT-FIELD plus the forbidden zero byte.
-                    (loop for index fixnum from start below end
-                          for code = (aref buffer index)
-                          never (or (zerop code) (<= 8 code 13) (= code 92))))
+                    (if json-p
+                        (loop for index fixnum from start below end
+                              for code = (aref buffer index)
+                              never (or (< code 32) (= code 34) (= code 92)))
+                        (loop for index fixnum from start below end
+                              for code = (aref buffer index)
+                              never (or (zerop code) (<= 8 code 13) (= code 92)))))
            (setf (fill-pointer output) end)))))))
 
 (defun copy-csv-field (bytes output format force)
@@ -127,3 +130,36 @@ signed decimal integer before using the allocation-free DataRow encoder."
                                     value (value->text value type)) output))))
   (payload-push-byte output 10)
   output)
+
+(defun prepare-copy-json-fields (targets)
+  "Escape names once. Keep duplicate labels in projection order."
+  (loop for target in targets for first = t then nil
+        collect (cons (getf target :type)
+                      (string->bytes
+                       (with-output-to-string (out)
+                         (write-char (if first #\{ #\,) out)
+                         (sql-json-write-string (getf target :name) out)
+                         (write-char #\: out))))))
+
+(defun copy-json-row (values fields output array-p first)
+  "Emit the record directly, delegating escaped and nontrivial values to
+the SQL JSON renderer. FORCE_ARRAY separators belong in the row frame."
+  (setf (fill-pointer output) 0)
+  (when array-p (payload-push-byte output (if first 32 44)))
+  (unless fields (payload-push-byte output 123))
+  (loop for value across values for (type . prefix) in fields
+        do (payload-push output prefix)
+           (cond ((eq value +null+) (payload-push output #(110 117 108 108)))
+                 ((and (member type '(:int2 :int4 :int8))
+                       (try-store-copy-field value type output)))
+                 ((member type '(:text :varchar))
+                  (ensure-payload-capacity output (+ (length output) (length value) 2))
+                  (payload-push-byte output 34)
+                  (if (try-store-copy-field value type output t)
+                      (payload-push-byte output 34)
+                      (progn
+                        (decf (fill-pointer output))
+                        (payload-push-string output (sql-to-json value type 1)))))
+                 (t (payload-push-string output (sql-to-json value type 1)))))
+  (payload-push-byte output 125)
+  (payload-push-byte output 10))

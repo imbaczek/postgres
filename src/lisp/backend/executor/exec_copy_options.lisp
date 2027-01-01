@@ -9,7 +9,7 @@
   (escape 34 :type (unsigned-byte 8))
   null null-text default defaults
   (header 0)
-  names force-quote force-not-null force-null)
+  names force-quote force-not-null force-null force-array-p)
 
 (defun copy-column-flags (value names table)
   "Use positions in the transfer, even for reordered or dropped columns.
@@ -80,9 +80,7 @@ A known column left out of the list is different from an unknown one."
       (ereport "22023" "COPY requires a positive REJECT_LIMIT with ON_ERROR IGNORE"))
     (when (and on-error (not (string-equal on-error "stop")))
       (ereport "0A000" "COPY only supports ON_ERROR STOP"))
-    (when (getf options :freeze) (ereport "0A000" "COPY FREEZE is not supported"))
-    (when (member kind '(:binary :json))
-      (ereport "0A000" "COPY ~a is not supported" kind))))
+    (when (getf options :freeze) (ereport "0A000" "COPY FREEZE is not supported"))))
 
 (defun check-copy-markers (csv-p delimiter quote null default)
   "Validate raw field markers before unescaping, as in ProcessCopyOptions."
@@ -105,6 +103,9 @@ Resolve FORCE lists once against the admitted table or query output names."
   (unless options (return-from prepare-copy-format nil))
   (let ((kind (getf options :format :text)))
     (check-copy-mode options kind from-p)
+    (when (member kind '(:binary :json))
+      (return-from prepare-copy-format
+        (make-copy-format :kind kind :force-array-p (getf options :force_array))))
     (let* ((csv-p (eq kind :csv))
            (header (getf options :header 0))
            (sep (getf options :delimiter))

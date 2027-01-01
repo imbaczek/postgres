@@ -260,6 +260,13 @@ Return the row index and, for an in-memory row, its charge in bytes."
         (query-row-spool-index-buffer spool) nil)
   (values))
 
+(defun discard-query-row-spool (spool)
+  "Close an unshared spool and release its file quota now. Closing alone
+leaves the data file available for adoption until the query scope ends."
+  (unwind-protect (close-query-row-spool spool)
+    (when (query-row-spool-pathname spool)
+      (delete-query-temp-file (query-row-spool-pathname spool)))))
+
 (defmacro with-query-spill-resource
     ((resource constructor closer &optional (memory-limit nil memory-limit-p))
      &body body)

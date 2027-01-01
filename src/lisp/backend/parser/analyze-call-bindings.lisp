@@ -298,11 +298,16 @@ Routine replacement preserves the OID but can change volatility."
   (or (getf (cdddr call) :routine-oid)
       (not (member (scalar-builtin-family-volatility (second call)) '(:immutable :stable)))))
 
-(defun analyzed-expression-volatile-p (form)
-  "Only known stable or immutable builtins may share an aggregate transition."
+(defun analyzed-expression-volatile-p (form &key except-nextval)
+  "Only known stable or immutable builtins may share an aggregate transition.
+COPY can also batch a builtin nextval default. Still walk its arguments and
+treat a user routine of the same name as volatile."
   (some-local-plan-expression
    (lambda (node walk)
      (declare (ignore walk))
      (or (eq (first node) :subplan)
-         (and (eq (first node) :func) (analyzed-function-volatile-p node))))
+         (and (eq (first node) :func)
+              (not (and except-nextval (equal (second node) "nextval")
+                        (not (getf (cdddr node) :routine-oid))))
+              (analyzed-function-volatile-p node))))
    form))
