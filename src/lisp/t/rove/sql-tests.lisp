@@ -2735,7 +2735,11 @@
   (dolist (c '(("abc" "a%c" "\\" "abc") ("abc" "a_c" "\\" "abc")
                ("abbbc" "a(b|d)+c" "\\" "abbbc") ("abc" "a[b-d]c" "\\" "abc")
                ("a%c" "a\\%c" "\\" "a%c") ("abc" "a?b*c" "\\" "abc")
-               ("abbc" "ab{2}c" "\\" "abbc") ("xyz" "a%c" "\\" :null)))
+               ("abbc" "ab{2}c" "\\" "abbc") ("xyz" "a%c" "\\" :null)
+               ("éx" "[é]_" "ü" "éx") ("éx" "[üé]_" "ü" "éx")
+               ("éxy" "[é]%" "ü" "éxy") ("éxy" "[é]_" "ü" :null)
+               ("β7" "[^α]_" "ğ" "β7") ("]ß" "[]Ä]_" "ž" "]ß")
+               ("é7" "[é]_" "" "é7") ("ü7" "[üü]_" "ü" "ü7")))
     (destructuring-bind (text pat esc expected) c
       (rove:ok (equal (if (eq expected :null) +null+ expected)
                       (sql-similar-substring text pat esc))
@@ -2848,6 +2852,7 @@
                  ("SELECT 'abc' || 'def', 'abc' LIKE 'a%c', 'abc' NOT LIKE 'z%', 'ABC' ILIKE 'a%'"
                   ("abcdef" t t t))
                  ("SELECT 'abc' SIMILAR TO 'a(b|d)c', 'abc' NOT SIMILAR TO 'z%'" (t t))
+                 ("SELECT 'éx' SIMILAR TO '[é]_' ESCAPE 'ü', 'éx' SIMILAR TO '[üé]_' ESCAPE 'ü'" (t t))
                  ("SELECT CASE 2 WHEN 1 THEN 'a' WHEN 2 THEN 'b' ELSE 'c' END" ("b"))
                  ("SELECT CASE WHEN 1 > 2 THEN 'x' WHEN 2 > 1 THEN 'y' ELSE 'z' END" ("y"))
                  ("SELECT 1::int8, 1.5::float8, '123'::int4, 123::text, 't'::bool" (1 1.5d0 123 "123" t))

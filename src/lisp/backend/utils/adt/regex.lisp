@@ -443,18 +443,10 @@ The matcher accepts embedded options, so encode the final options in one prefix.
         (class-position 0))
     (with-output-to-string (out)
       (write-string "^(?:" out)
+      ;; Lisp iterates decoded characters, so similar_escape_internal's
+      ;; single-byte class rules also cover multibyte escape characters.
       (loop for character across pattern
             do (cond
-                 ;; With a multibyte escape, PostgreSQL copies multibyte
-                 ;; pattern characters without advancing the class position.
-                 ((and escape-character (> (char-code escape-character) 127)
-                       (> (char-code character) 127))
-                  (cond (escaped-p
-                         (write-char #\\ out)
-                         (write-char character out)
-                         (setf escaped-p nil))
-                        ((char= character escape-character) (setf escaped-p t))
-                        (t (write-char character out))))
                  (escaped-p
                   (if (and (char= character #\") (zerop bracket-depth))
                       (progn
