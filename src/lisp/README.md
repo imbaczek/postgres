@@ -9,6 +9,8 @@ function names (`tcop`, `libpq`, `access/heap`, `access/nbtree`, `access/transam
 This is an educational port. Avoid production use. See "Known gaps" below.
 The [backend guide](MODULES.md) follows SELECT, index construction and
 VACUUM through the source and explains where each resource is owned.
+The [compatibility matrix](COMPATIBILITY.md) compares the native backend with
+the PostgreSQL manual and links individual features to checks and source.
 
 ## Requirements
 
@@ -456,21 +458,23 @@ smart/fast/immediate shutdown and escalation.
 
 ## Supported SQL
 
-Single-row `VALUES` queries are supported as standalone queries, set-operation
-arms, and derived tables, including recursive CTE seeds. Multiple rows in a
-`VALUES` query are rejected with SQLSTATE `0A000`; this does not change
-`INSERT ... VALUES` support. `GREATEST` and `LEAST` choose a common supported
+[VALUES](compatibility.html#id=queries-values) supports multiple rows, including
+standalone ordered queries and derived tables. Single rows can also serve as
+set-operation arms and recursive CTE seeds.
+`GREATEST` and `LEAST` choose a common supported
 type and ignore NULL inputs unless all inputs are NULL. `chr`, `array_to_string`
 and `string_to_array` support the corresponding text and array operations,
 including optional NULL replacement arguments.
 The deprecated `txid_current()` assigns or returns the current top-level
 transaction ID when executed, and rejects calls during recovery.
-Scalar `oid8` supports text input and output, casts from signed integers and
-`oid`, casts to `bigint`, implicit integer coercion and JSON conversion. General
-storage, array and binary type parity are not provided.
-`DO` supports a limited inline PL/pgSQL block containing nested BEGIN/END,
-NULL, SET, RESET and PERFORM statements. Variables and control flow are not
-supported. Inline source is compiled when the command executes.
+Scalar [`oid8`](compatibility.html#id=type.oid8) supports text input and output,
+column storage, casts from signed integers and `oid`, casts to `bigint`, implicit
+integer coercion and JSON conversion. Array and binary support remain limited.
+
+[`DO`](compatibility.html#id=sql-do) compiles inline PL/pgSQL when the command
+executes. Blocks can declare variables, assign values, branch with `IF`, loop,
+execute dynamic SQL and handle exceptions. `ASSERT` and bound cursor
+declarations are outside this subset.
 
 Supported scalar and fixed-descriptor composite functions can appear in `FROM`.
 A scalar function produces one row even when its value is NULL or FALSE. Its
@@ -479,8 +483,10 @@ one-column derived table still denotes a record. A set-returning call must be at
 the top level of a FROM item; scalar subqueries keep their own query context.
 Dynamic RECORD results without a supported descriptor are not supported.
 
-Table columns support `smallint`/`int2`, `int`/`integer`/`int4`, `bigint`/`int8`,
-`numeric`/`decimal` (including precision and scale), `real`/`float4`,
+Supported [column types](compatibility.html#area=Data+types) include
+`boolean`/`bool`, `smallint`/`int2`, `int`/`integer`/`int4`, `bigint`/`int8`,
+`oid8`, `inet`, `uuid`, `numeric`/`decimal` (including precision and scale),
+`real`/`float4`,
 `double precision`/`float8`, `date`, `time` and `timestamp` with or without time
 zone, `interval`, `varchar` / `character varying`, `text`, `bytea`, `json`,
 `jsonb`, `bytea[]`, `json[]`, and `jsonb[]`. Unbounded variable-width values, including `numeric`, can use
@@ -996,10 +1002,10 @@ UPDATE t [AS alias] SET col = expr [, ...] [FROM source [, ...]]
 DELETE FROM t [AS alias] [USING source [, ...]] [WHERE e] [RETURNING expr, ... | *];
 ```
 
-`LIMIT` currently accepts a signed numeric literal. Decimal literals are coerced
-to bigint with ties rounded away from zero, as in PostgreSQL; a negative result
-is rejected. General expression-valued limits, parameters, `NULL`, `ALL`, and
-`OFFSET` remain outside this grammar subset.
+Queries accept [row limits](compatibility.html#id=queries-limit) including
+`LIMIT ALL`, `LIMIT NULL`, expression counts, `OFFSET` and `FETCH FIRST` or
+`FETCH NEXT`. Use `ORDER BY` with `WITH TIES` to include peers of the last row.
+Negative limits are rejected.
 
 Expression subqueries support correlated and uncorrelated `EXISTS`, scalar
 subqueries, `IN`/`NOT IN`, and comparisons with `ANY`/`SOME`/`ALL`.
@@ -1008,7 +1014,7 @@ supported clauses and types, including their metadata and type checks. See
 [the subquery design and tests](t/SUBQUERIES.md) for concurrency semantics and
 known parity limits.
 
-SELECT CTEs can prefix INSERT, UPDATE and DELETE. RETURNING supports scalar
+SELECT CTEs can prefix INSERT, UPDATE, DELETE and MERGE. RETURNING supports scalar
 expressions, subqueries, qualified stars, OLD/NEW fields and aliases declared
 with `RETURNING WITH (OLD AS o, NEW AS n)`. Results are buffered in a spillable
 store until the statement succeeds. See [DML scope and tests](t/DML.md) for
@@ -1028,20 +1034,19 @@ dependencies and a single legal self-reference. Ordinary `UNION DISTINCT` is
 also supported. See [nonrecursive CTEs](t/CTES.md) and [recursive CTEs](t/RECURSIVE-CTES.md)
 for behavior and limits.
 
-Window expressions support `row_number()`, `rank()`, `dense_rank()`, `count(*)`,
-`count(expr)`, `min`, `max`, `sum`, `avg` and text `array_agg`, with multiple inline
-or named windows and supported inheritance. The default is peer-aware
-`RANGE UNBOUNDED PRECEDING` through
-`CURRENT ROW`; explicit `ROWS` or `RANGE` supports that prefix or an unbounded
-following end. See [window functions](t/WINDOWS.md) for boundaries and tests.
+[Window expressions](compatibility.html#id=queries-window) support ranking,
+`ntile`, `lead`, `lag`, value functions and selected aggregates. Inline and
+named windows are available. The default frame runs from the partition start
+through the current peer group. See the [frame checks](compatibility.html#id=window-offsets)
+and [window tests](t/WINDOWS.md) for boundaries.
 
 Function calls accept `ALL` before their arguments; it has the same effect as
 omitting it, including for scalar functions. `DISTINCT` and an `ORDER BY`
 inside the argument list are parsed as aggregate decorations. Function lookup
 uses the ordinary arguments first, so an unknown signature fails lookup; after
 a scalar function is selected, these decorations are rejected before argument
-coercion. Aggregate `DISTINCT` and argument-level `ORDER BY` remain unsupported,
-as do these modifiers on window calls.
+coercion. [Aggregate examples](compatibility.html#id=syntax-aggregates) include
+`count(DISTINCT label)`, `sum(DISTINCT n)` and `array_agg(i ORDER BY tag DESC)`.
 
 Sequence expressions support `nextval('sequence')`, `currval('sequence')`, and
 `setval('sequence', value [, is_called])`. Supported scalar expressions can be
@@ -2361,7 +2366,10 @@ recorded in [`vendor/swank/README.md`](vendor/swank/README.md).
   Derived SELECTs in `FROM` support `LATERAL` references. `HAVING`, ordinary
   `DISTINCT`, `UNION`/`UNION ALL`, and the expression subqueries described above are
   supported; see [HAVING and LATERAL](t/HAVING-LATERAL.md) for scope and tests.
-  Row-valued and MULTIEXPR subqueries and `DISTINCT ON` remain unsupported.
+  [DISTINCT ON](compatibility.html#id=queries-distinct) works with ordered
+  input. A subquery can supply several columns to an UPDATE assignment.
+  [Comparing a pair to a two-column subquery](compatibility.html#id=functions-subquery-single-row-comp)
+  still fails.
   Hash subplans, full optimizer constant folding, and subquery decorrelation are
   not implemented. Nested-loop
   INNER/CROSS join order uses a greedy statistics-based choice, while outer
@@ -2372,11 +2380,10 @@ recorded in [`vendor/swank/README.md`](vendor/swank/README.md).
   use sequential scans and source order. Nonrecursive `NOT MATERIALIZED` uses
   per-reference plans with limited safe filter pushdown, not full joint optimization; remaining
   planning differences can affect error timing as well as performance.
-- Window support is limited to the functions and frames listed above. `lead`,
-  `lag`, value functions, `ntile`, floating-point rank functions, `ROWS` offset
-  bounds, `GROUPS`, exclusions and window `DISTINCT` are deferred. Aggregate
+- Window support is limited to the functions and frames listed above. `ROWS`
+  offset bounds, `GROUPS`, exclusions and window `DISTINCT` are deferred. Aggregate
   windows accept `FILTER`, and `RANGE` supports typed offset bounds.
-- No `OFFSET`/`FETCH`. `ORDER BY` accepts multiple keys with `ASC`/`DESC` and
+- `ORDER BY` accepts multiple keys with `ASC`/`DESC` and
   uses bounded in-memory runs with external merge when needed.
 - Foreign keys and `NOT NULL`/`UNIQUE` beyond what is listed above are unsupported.
 - `ANALYZE table` scans visible heap rows to count them exactly and keeps a
@@ -2404,16 +2411,15 @@ recorded in [`vendor/swank/README.md`](vendor/swank/README.md).
 - Text comparisons use byte order, equivalent to C collation for ASCII.
   B-tree text keys preserve that order. GIN and BRIN cannot supply
   an `ORDER BY` result directly.
-- Boolean and other unlisted table column types are unsupported. `text` and
-  unbounded `varchar` are distinct supported types; `varchar(n)` accepts lengths
-  from 1 through 10485760.
+- `text` and unbounded `varchar` are distinct types. `varchar(n)` accepts
+  lengths from 1 through 10485760.
 - `pg_terminate_backend` (and fast/immediate shutdown) unwinds the target with
   an SBCL thread interrupt at an arbitrary point instead of PostgreSQL's
   deferred safe-point check. An interrupt during WAL I/O forces server shutdown;
   this remains a divergence from PostgreSQL's signal handling.
-- `\d`, `\dt`, `\l` fail because the catalog SQL uses constructs beyond this
-  subset (regex operators, `pg_catalog` functions); `psql` prints an error and
-  shows no listing.
+- The checkout's [psql](compatibility.html#area=psql) can list and describe
+  tables with `\d` and `\dt`. `\l` shows the native database inventory.
+  Commands such as `\dx` and `\dF` fail on missing catalogs.
 
 
 The Linux launcher owns PGDATA before storage initialization and writes the
