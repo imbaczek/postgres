@@ -14,6 +14,10 @@ protocol, catalog, or recovery boundary.
 | P1 | `cb94cb4124c` | `0e7c0a3fa2a` advances by characters in multibyte `SIMILAR TO` classes | SQL parity and 119 regex Rove tests |
 | P1 | `2bccda98aca` | `7777a9f24ca` validates the final file setting after a superseding assignment | 197 startup and reload checks |
 
+The checkout's older C binary still returns NULL for `substring('éx'
+SIMILAR '[é]%' ESCAPE '🦉')`. The fixed `cb94cb4124c` translator matches
+`éx`; the transactional catalog fixture now expects that upstream behavior.
+
 The existing mixed-index assertion was corrected in `2365587be37`. Both
 plain and index-only paths are forced at the intended visibility state, and
 the 254 paired statements complete against C.

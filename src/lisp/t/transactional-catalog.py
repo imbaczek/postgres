@@ -5708,6 +5708,8 @@ def verify_regex_substring(port):
             "       substring('foo' FROM 'foo(bar)?'), substring('foo' FROM '^x'), "
             "       substring('foo' FROM '()'), substring(NULL::text FROM 'x')"
         ) == [["🦉", "oo", None, None, "", None]]
+        # cb94cb4124c fixes this multibyte character-class case. The older
+        # checkout C binary returned NULL for 'éx'; current PostgreSQL matches.
         assert connection.query(
             "SELECT substring('abc' SIMILAR '%#\"b#\"%' ESCAPE '#'), "
             "       substring('x123y', '%#\"[[:digit:]]+#\"%', '#'), "
@@ -5719,7 +5721,7 @@ def verify_regex_substring(port):
             "       substring('é%' SIMILAR '[é]%' ESCAPE '🦉'), "
             "       substring('abc' SIMILAR 'b' ESCAPE ''), "
             "       substring('abc' SIMILAR 'abc' ESCAPE NULL)"
-        ) == [["b", "123", "a%c", "abc", "aaaXbbb", "b", None, "é%", None, None]]
+        ) == [["b", "123", "a%c", "abc", "aaaXbbb", "b", "éx", "é%", None, None]]
         for sql, sqlstate in (
             ("SELECT substring('text' FROM '[z-a]')", "2201B"),
             ("SELECT substring('abc' SIMILAR 'abc' ESCAPE 'ab')", "22025"),
