@@ -197,11 +197,15 @@ Charging both source and output is conservative for projection-only sorts."
          (load-time-value (query-spill-value-size nil) t)
          (+ +query-spill-vector-overhead+ integer-size)))))
 
+(deftype inline-sort-value ()
+  "These values retain only a single slot in each sort item."
+  '(or fixnum symbol character))
+
 (defun projected-sort-value-charge (value)
   "Estimate storage retained outside the parent slot of a projected sort value.
 Complex values keep the generic estimate because their backing storage varies."
   (typecase value
-    ((or fixnum symbol character) 0)
+    (inline-sort-value 0)
     (cons
      ;; Metadata sorts pair the projection with its source. A spill can
      ;; decode them independently even when the input shared both vectors.
@@ -212,7 +216,8 @@ Complex values keep the generic estimate because their backing storage varies."
     (simple-base-string (+ 32 (length value)))
     (simple-vector
      (+ 24 (* 8 (length value))
-        (loop for element across value sum (projected-sort-value-charge element))))
+        (loop for element across value
+              unless (typep element 'inline-sort-value) sum (projected-sort-value-charge element))))
     (otherwise (query-spill-value-size value))))
 
 (defun projected-sort-item-charge (item)
