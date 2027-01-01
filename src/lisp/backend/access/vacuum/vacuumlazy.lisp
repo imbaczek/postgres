@@ -8,6 +8,9 @@
 (defconstant +vacuum-max-indexed-dead-tids+ 131072
   "Collect more dead TIDs to amortize a full scan of each index.
 Check the threshold after the current heap page.")
+(defvar *vacuum-disable-page-skipping* nil
+  "During an explicit repair, use the map only to detect changes.
+The heap is authoritative for both visibility and the dead tuple survey.")
 (defvar *vacuum-proposal-page* nil
   "Private workspace for page proposals in the current vacuum scan.")
 
@@ -199,7 +202,7 @@ VM-KNOWN-CLEAR-P means the scan already proved the block's VM bits are clear."
         (with-visibilitymap-page-batch
             (relfilenode block (unless (and vm-known-clear-p (zerop visibility-status))
                                  visibility-status)
-                         *vacuum-visibility-page*)
+                         *vacuum-visibility-page* *vacuum-disable-page-skipping*)
           (when (or (buf-clean-source-current-p *vacuum-source-page-handle*
                                                 source-page relfilenode block :main)
                     (with-buf-read-page
@@ -504,7 +507,8 @@ the page, discard the proposal and rescan. Survey the borrowed source only on th
         (block scan
           (with-vacuum-page-retry (page source-page relfilenode block :copy-source-p nil)
             (when survey-range-function
-              (funcall survey-range-function block (1+ block) old-status source-page)
+              (funcall survey-range-function block (1+ block)
+                       (if *vacuum-disable-page-skipping* 0 old-status) source-page)
               (setf survey-range-function nil))
             (multiple-value-bind (dead-offsets retained-dead reclaimed survivor-status live dead-count write-page-p compacted-p packed-action-bytes)
                 (block proposal
@@ -522,7 +526,11 @@ the page, discard the proposal and rescan. Survey the borrowed source only on th
                   (vacuum-scan-page-proposal page oldest-xmin freeze-cutoff accounting-xmin unindexed-fsm count-live-p))
               ;; Pending index references prevent publication of either VM bit.
               (let* ((vm-status (if dead-offsets 0 survivor-status))
-                     (modified (or write-page-p (/= old-status vm-status))))
+                     ;; Send a base image at the first accepted slot in each map
+                     ;; page. A standby can have stale bits where ours are clear.
+                     (modified (or write-page-p (/= old-status vm-status)
+                                   (and *vacuum-disable-page-skipping*
+                                        (zerop (mod block +vm-heap-blocks-per-page+))))))
                 (when (or (not modified)
                           (try-vacuum-page-publication
                            relfilenode block source-page :page page :write-page-p write-page-p
@@ -802,6 +810,8 @@ Return NIL for fully covered relations or short scans that skip the shortcut."
 A dirty tail need not force a map lookup for each preceding page.
 Stop at a change of status to keep frozen counts and the recovery
 survey exact. NIL END requests one page, as required by page hooks."
+  (when *vacuum-disable-page-skipping*
+    (return-from vacuum-visibility-run (visibilitymap-status node start)))
   ;; The outer loop polls by block number. Never step over its next poll.
   (when (and end *vacuum-stop-requested-p*)
     (setf end (min end (+ start (- +vacuum-stop-interval+ (mod start +vacuum-stop-interval+))))))
@@ -864,7 +874,7 @@ sampled visibility bits, and a read-only source valid during the call, or NIL fo
             ;; lock. Row writers only clear bits, and any map page created
             ;; during this scan has clear bits for heap blocks still ahead.
             ;; A per-page hook may change the map for a future block.
-            (first-known-clear-block (unless after-page-function
+            (first-known-clear-block (unless (or after-page-function *vacuum-disable-page-skipping*)
                                        (vacuum-first-unmapped-heap-block relfilenode nblocks)))
             (*smgr-read-window* (when (>= nblocks 4) (make-smgr-read-window *vacuum-source-page* nblocks t)))
             (pending-blocks nil)

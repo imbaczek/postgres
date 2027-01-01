@@ -99,6 +99,41 @@
                (close-index-only-visibility proof))
              (rove:ok (not (index-only-page-visible-p proof 0)))))))))
 
+(rove:deftest visibility-repair-keeps-the-current-sibling-and-retries-stale-heap-pages
+    (call-with-index-only-visibility-test
+     (lambda (table index snapshot lease)
+       (declare (ignore index snapshot lease))
+       (let* ((node (pg-class-relfilenode table))
+              (source (buf-read node 0))
+              (stale (copy-seq source)))
+         (setf (aref stale 0) (logxor 1 (aref stale 0)))
+         (call-with-heap-vacuum-workspace
+          node
+          (lambda ()
+            ;; Normal clear preserves a missing fork. Even a repair must
+            ;; discard the edit if someone has replaced the source page.
+            (rove:ok (try-vacuum-page-publication node 0 source))
+            (rove:ok (zerop (buf-nblocks node :visibility)))
+            (let ((*vacuum-disable-page-skipping* t))
+              (rove:ng (try-vacuum-page-publication node 0 stale))
+              (rove:ok (zerop (buf-nblocks node :visibility)))
+              (rove:ok (try-vacuum-page-publication node 0 source))
+              (rove:ok (= 1 (buf-nblocks node :visibility)))
+              (rove:ok (zerop (visibilitymap-status node 0)))
+              (visibilitymap-mark-visible node 0 t)
+              (visibilitymap-mark-visible node 1 t)
+              (multiple-value-bind (status end) (vacuum-visibility-run node 0 2 3)
+                (rove:ok (= status 3))
+                (rove:ng end))
+              ;; A writer clears the adjacent slot after our scan. Neither
+              ;; a losing retry nor publication may bring back its bits.
+              (visibilitymap-clear node 1)
+              (rove:ng (try-vacuum-page-publication node 0 stale))
+              (rove:ok (= 3 (visibilitymap-status node 0)))
+              (rove:ok (try-vacuum-page-publication node 0 source))
+              (rove:ok (zerop (visibilitymap-status node 0)))
+              (rove:ok (zerop (visibilitymap-status node 1))))))))))
+
 (rove:deftest index-only-visibility-publication
     (call-with-index-only-visibility-test
      (lambda (table index snapshot lease)

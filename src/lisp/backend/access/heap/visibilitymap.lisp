@@ -182,22 +182,23 @@ WORKSPACE is a private page buffer whose contents WAL copies before retaining th
               (visibilitymap-extend-page relfilenode vm-block new-page))))))
   (values))
 
-(defun visibilitymap-stage-update (node block status workspace outer)
+(defun visibilitymap-stage-update (node block status workspace outer authoritative-p)
   "Stage a replacement or return one deferred edit for the outer publication."
   (when status
     (when outer
       (multiple-value-bind (page offset byte) (visibilitymap-prepare-dirty-byte-update node block status)
         (when page (return-from visibilitymap-stage-update (values page offset byte)))))
-    (if (zerop status)
+    (if (and (zerop status) (not authoritative-p))
         (visibilitymap-clear node block :recycle)
         (visibilitymap-set-status node block status workspace)))
   (values))
 
-(defmacro with-visibilitymap-page-batch ((node block status &optional workspace) &body body)
+(defmacro with-visibilitymap-page-batch ((node block status &optional workspace authoritative-p) &body body)
   "Publish BODY's heap writes and finish with one visibility map edit.
 A false body result or NIL status skips the map edit. Nested batches
 stage a full map version for subsequent reads and rollback. Only the
-outer batch can defer the byte store until publication succeeds."
+outer batch can defer the byte store until publication succeeds.
+AUTHORITATIVE-P requires a dirty map image even for an already clear slot."
   (let ((outer (gensym "OUTER-")) (page (gensym "VM-PAGE-"))
                                   (offset (gensym "OFFSET-")) (byte (gensym "BYTE-")))
     `(let ((,outer (null *wal-page-batch*)) ,page ,offset ,byte)
@@ -205,7 +206,7 @@ outer batch can defer the byte store until publication succeeds."
          :on-publish (when ,page (setf (aref ,page ,offset) ,byte))
          (when (progn ,@body)
            (multiple-value-setq (,page ,offset ,byte)
-             (visibilitymap-stage-update ,node ,block ,status ,workspace ,outer))
+             (visibilitymap-stage-update ,node ,block ,status ,workspace ,outer ,authoritative-p))
            t)))))
 
 (defun visibilitymap-mark-visible (relfilenode heap-block &optional all-frozen)

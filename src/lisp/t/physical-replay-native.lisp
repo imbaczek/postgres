@@ -58,17 +58,18 @@
             (when (and (eq point :after-redo) saw-pages)
               (sb-posix:kill (sb-posix:getpid) sb-posix:sigkill))))))
 
-(defun physical-test-crash-at-recovery-boundary (cut expected)
-  "Check durable receipt before redo, then die at CUT on the last terminal.
+(defun physical-test-crash-at-recovery-boundary (cut expected &optional terminal)
+  "Check durable receipt before redo, then die at CUT at the requested terminal.
 Re-read both controls rather than trusting their in-memory frontiers."
   (let* ((store *physical-receive-store*)
-         (target (physical-store-flushed-lsn store))
+         (received (physical-store-flushed-lsn store))
+         (target (or terminal received))
          (before nil))
-    (assert (< *last-replay-lsn* target))
+    (assert (and (< *last-replay-lsn* target) (<= target received)))
     (labels ((check-receipt ()
                (let ((probe (copy-physical-store store)))
                  (physical-store-load-control probe)
-                 (assert (= target (physical-store-flushed-lsn probe)))
+                 (assert (= received (physical-store-flushed-lsn probe)))
                  (assert (= (physical-store-flushed-digest probe)
                             (physical-store-flushed-digest store)))))
              (cut-here ()
@@ -89,7 +90,8 @@ Re-read both controls rather than trusting their in-memory frontiers."
                     (assert (ecase expected
                               (:commit (= type +wal-record-commit+))
                               (:catalog (wal-catalog-terminal-type-p type))
-                              (:reset (= type +wal-record-clog-reset+)))))
+                              (:reset (= type +wal-record-clog-reset+))
+                              (:maintenance (= type +wal-record-maintenance+)))))
                   (check-receipt)
                   (setf before *last-replay-lsn*)
                   (assert (< before target)))
@@ -110,6 +112,45 @@ The disposable source is idle. Use normal WAL reservation, freeze and reset."
       (setf *next-xid* *xid-batch-end*)))
   (complete-xid-wraparound)
   (assert (= *next-xid* *xid-wrap-completed-through* (+ +xid-cycle+ +first-normal-xid+))))
+
+(defun physical-test-corrupt-visibility (node block status)
+  "Alter a clean home page on an idle process, leaving the LSN and checksum
+valid so the test exercises logical repair, not bad-page rejection."
+  (multiple-value-bind (map-block offset shift) (visibilitymap-location block)
+    (let ((page (smgr-read node map-block :visibility)))
+      (assert (zerop (visibilitymap-status node block)))
+      (assert (zerop (ldb (byte 2 shift) (aref page offset))))
+      (setf (ldb (byte 2 shift) (aref page offset)) status)
+      (wal-stamp-page page (page-u64 page +pd-lsn-off+) node map-block :visibility)
+      (smgr-write node map-block page :visibility)
+      (assert (= status (visibilitymap-status node block))))))
+
+(defun physical-test-map-images (node start)
+  "Count VM images and heap edits for NODE. Identify a maintenance terminal
+containing both compact heap redo and a VM image, for the crash test."
+  (let ((maps 0) (heaps 0) (compact 0) (map-p nil) (compact-p nil) (paired 0))
+    (sb-thread:with-mutex (*wal-lock*)
+      (wal-scan
+       (lambda (record)
+         (let ((type (wal-record-type record)))
+           (cond
+             ((wal-page-record-p record)
+              (loop for (relation block fork) in (wal-record-page-locations record)
+                    when (= relation node)
+                      do (cond ((eq fork :visibility)
+                                (assert (and (zerop block) (= type +wal-record-pages+)))
+                                (incf maps)
+                                (setf map-p t))
+                               ((= type +wal-record-vacuum-pages+)
+                                (incf compact)
+                                (setf compact-p t))
+                               (t (incf heaps)))))
+             ((= type +wal-record-maintenance+)
+              (when (and map-p compact-p)
+                (setf paired (wal-record-end record)))
+              (setf map-p nil compact-p nil)))))
+       start :end-lsn *wal-durable-lsn*))
+    (format t "IMAGES ~d ~d ~d ~d~%" maps heaps compact paired)))
 
 (defun physical-test-error-after-redo ()
   (let ((saw-pages nil))

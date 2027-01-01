@@ -76,32 +76,10 @@
       (list* :table (car first) :other-tables (mapcar #'car rest)
              :only-flags (mapcar #'cdr (cons first rest)) nil))))
 
-(defun parse-vacuum (p)
-  (let ((full-p nil) (freeze-p nil) (analyze-p nil))
-    (if (match-punct p #\()
-        (progn
-          (loop
-            (cond ((match-kw p "full") (setf full-p t))
-                  ((match-kw p "freeze") (setf freeze-p t))
-                  ((or (match-kw p "analyze") (match-kw p "analyse"))
-                   (setf analyze-p t))
-                  (t (syntax-error p "expected FULL, FREEZE or ANALYZE")))
-            (unless (match-punct p #\,) (return)))
-          (expect-punct p #\)))
-        (progn
-          (setf full-p (match-kw p "full")
-                freeze-p (match-kw p "freeze")
-                analyze-p (or (match-kw p "analyze") (match-kw p "analyse")))))
-    (list* :type :vacuum :full-p full-p :freeze-p freeze-p :analyze-p analyze-p
-           (parse-maintenance-targets p))))
-
-(defun parse-analyze (p)
-  (list* :type :analyze (parse-maintenance-targets p)))
-
-(defun parse-explain-option-value (p)
+(defun parse-utility-option-value (p)
   "Read the raw utility option argument before applying option-specific rules."
   (when (or (punct-p p #\,) (punct-p p #\)))
-    (return-from parse-explain-option-value (values nil :omitted)))
+    (return-from parse-utility-option-value (values nil :omitted)))
   (let* ((negative-p (match-op p "-"))
          (signed-p (or negative-p (match-op p "+")))
          (kind (pkind p)))
@@ -114,6 +92,42 @@
                     (t (concatenate 'string "-" value)))
               kind))))
 
+(defun decode-utility-boolean (key name value kind)
+  "Use defGetBoolean's accepted spellings for utility options.
+Return the diagnostic separately so EXPLAIN can defer reporting it."
+  (cond ((or (eq kind :omitted) (and (eq kind :integer) (= value 1)))
+         (values key t))
+        ((and (eq kind :integer) (zerop value)) (values key nil))
+        ((and (member kind '(:ident :string))
+              (member value '("true" "false" "on" "off") :test #'string-equal))
+         (values key (not (null (member value '("true" "on") :test #'string-equal)))))
+        (t (values nil nil (list "42601" "~a requires a Boolean value" name)))))
+
+(defun parse-vacuum (p)
+  (let ((options (list :full-p nil :freeze-p nil :analyze-p nil)))
+    (if (match-punct p #\()
+        (progn
+          (loop for name = (pident p)
+                for key = (cdr (assoc name '(("full" . :full-p) ("freeze" . :freeze-p)
+                                             ("analyze" . :analyze-p) ("analyse" . :analyze-p)
+                                             ("disable_page_skipping" . :disable-page-skipping-p))
+                                      :test #'string=))
+                do (unless key (ereport "42601" "unrecognized VACUUM option ~s" name))
+                   (multiple-value-bind (value kind) (parse-utility-option-value p)
+                     (multiple-value-bind (property enabled diagnostic)
+                         (decode-utility-boolean key name value kind)
+                       (when diagnostic (apply #'ereport diagnostic))
+                       (setf (getf options property) enabled)))
+                while (match-punct p #\,))
+          (expect-punct p #\)))
+        (setf (getf options :full-p) (match-kw p "full")
+              (getf options :freeze-p) (match-kw p "freeze")
+              (getf options :analyze-p) (or (match-kw p "analyze") (match-kw p "analyse"))))
+    (list* :type :vacuum (nconc options (parse-maintenance-targets p)))))
+
+(defun parse-analyze (p)
+  (list* :type :analyze (parse-maintenance-targets p)))
+
 (defun decode-explain-option (name value kind)
   "Return the option property and value, or a diagnostic.
 A true fourth value marks a result-descriptor error that precedes volatility checks."
@@ -121,14 +135,7 @@ A true fourth value marks a result-descriptor error that precedes volatility che
                                 ("buffers" . :buffers-p) ("costs" . :costs-p))
                          :test #'string=))))
     (cond
-      (key
-       (cond ((or (eq kind :omitted) (and (eq kind :integer) (= value 1)))
-              (values key t))
-             ((and (eq kind :integer) (zerop value)) (values key nil))
-             ((and (member kind '(:ident :string))
-                   (member value '("true" "false" "on" "off") :test #'string-equal))
-              (values key (not (null (member value '("true" "on") :test #'string-equal)))))
-             (t (values nil nil (list "42601" "~a requires a Boolean value" name)))))
+      (key (decode-utility-boolean key name value kind))
       ((string= name "format")
        (cond ((eq kind :omitted) (values nil nil (list "42601" "~a requires a parameter" name) t))
              ((and (stringp value) (string-equal value "text")) (values :format :text))
@@ -153,7 +160,7 @@ A true fourth value marks a result-descriptor error that precedes volatility che
     (when (match-punct p #\()
       (loop
         (let ((name (pident p)))
-          (multiple-value-bind (value kind) (parse-explain-option-value p)
+          (multiple-value-bind (value kind) (parse-utility-option-value p)
             (multiple-value-bind (key decoded diagnostic descriptor-error-p)
                 (decode-explain-option name value kind)
               (cond (key (setf (getf options key) decoded))

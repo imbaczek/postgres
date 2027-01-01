@@ -776,7 +776,17 @@
                  (rove:ok (equal seen '(2)))
                  (rove:ok (= dead-count 1))))
              (rove:ok (= reads attempts 2))
-             (rove:ok (equal surveys (list (list 5 6 +vm-all-visible-bit+ t 1)))))
+             (rove:ok (equal surveys (list (list 5 6 +vm-all-visible-bit+ t 1))))
+             ;; A repair may compare with the observed map, but the survey
+             ;; must still count dead tuples in a falsely all-visible page.
+             (let ((*vacuum-disable-page-skipping* t))
+               (setf attempts 0 reads 0 surveys nil)
+               (heap-vacuum-scan-page
+                19 5 200 150 nil nil 3 nil
+                (lambda (start end status page)
+                  (push (list start end status (eq page (aref sources 0)) reads) surveys)))
+               (rove:ok (= reads attempts 2))
+               (rove:ok (equal surveys '((5 6 0 t 1))))))
         (setf (symbol-function 'buf-acquire-read-page) read-page
               (symbol-function 'try-vacuum-page-publication) publish))))
 

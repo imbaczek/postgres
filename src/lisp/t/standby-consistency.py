@@ -3,6 +3,7 @@
 import argparse
 from contextlib import closing
 from pathlib import Path
+import re
 import shutil
 import signal
 import subprocess
@@ -33,9 +34,9 @@ def receive(source, standby):
     return target
 
 
-def crash_at(standby, cut, terminal):
+def crash_at(standby, cut, terminal, end=None):
     """Kill from inside a verified hook, and require the actual SIGKILL exit."""
-    standby.control(f"(physical-test-crash-at-recovery-boundary :{cut} :{terminal})")
+    standby.control(f"(physical-test-crash-at-recovery-boundary :{cut} :{terminal} {end or 'nil'})")
     try:
         standby.control("(physical-recovery-replay)")
         if cut in ("after-generation", "after-pointer"):
@@ -179,6 +180,101 @@ def reset_scenario(port, cut):
               flush=True)
 
 
+def visibility_scenario(port):
+    """Check a replica-only stale positive, a stale primary and compact replay."""
+    repair = "VACUUM (DISABLE_PAGE_SKIPPING) repairs"
+    small = "SELECT id FROM repairs WHERE id<=4 ORDER BY id"
+    totals = "SELECT count(*),sum(id) FROM repairs"
+    with closing(Connection(port)) as reference, owned_server() as source, closing(Pair(source, reference)) as pair:
+        reference.query("CREATE EXTENSION pg_visibility")
+        pair("CREATE TABLE repairs(id int PRIMARY KEY, v int) WITH (autovacuum_enabled=false)")
+        pair("INSERT INTO repairs SELECT i,i FROM generate_series(1,800) s(i)")
+        pair("VACUUM (DISABLE_PAGE_SKIPPING, FULL) repairs", "0A000")
+        pair("VACUUM (DISABLE_PAGE_SKIPPING 'yes') repairs", "42601")
+        pair("VACUUM (FULL false, FREEZE 1, DISABLE_PAGE_SKIPPING 0, ANALYSE off) repairs")
+        [[node]] = pair.local.query("SELECT relfilenode FROM pg_class WHERE relname='repairs'")
+        source.control(f'(load "{HOOKS}")')
+
+        def check_bits(server, expected):
+            visible, frozen = reference.query(
+                "SELECT all_visible,all_frozen FROM pg_visibility_map('repairs'::regclass,0)")[0]
+            assert ((visible == "t") + 2*(frozen == "t")) == expected
+            server.control(f"(assert (= {expected} (visibilitymap-status {node} 0)))")
+
+        def images(sql):
+            [[start]] = pair.local.query("SELECT pg_current_wal_insert_lsn()::text")
+            pair(sql)
+            out = source.control(f'(physical-test-map-images {node} (parse-replication-lsn "{start}"))')
+            match = re.search(r"IMAGES (\d+) (\d+) (\d+) (\d+)", out)
+            assert match, out
+            return tuple(map(int, match.groups()))
+
+        with recovery["backup"](source, "vm_repair") as standby:
+            standby.control(f'(load "{HOOKS}")')
+            standby.control("(physical-recovery-enable-streaming)")
+            with closing(Connection(source.port)) as local, closing(Connection(port)) as remote:
+                # The DELETE must remain too recent to prune even though its
+                # index entry is now invisible to new readers.
+                for holder in (local, remote):
+                    holder.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+                    assert holder.query(small) == [["1"], ["2"], ["3"], ["4"]]
+                pair("DELETE FROM repairs WHERE id=1")
+                pair(repair)
+                pair("CHECKPOINT")
+                receive(source, standby)
+                standby.control("(physical-recovery-replay)")
+                for server in (source, standby):
+                    check_bits(server, 0)
+                # The primary is already correct. An ordinary scan does no
+                # extra work. A requested repair must ship one map image.
+                standby.control(f"(physical-test-corrupt-visibility {node} 0 3)")
+                assert images("VACUUM (DISABLE_PAGE_SKIPPING false) repairs") == (0, 0, 0, 0)
+                assert images(repair) == (1, 0, 0, 0)
+                receive(source, standby)
+                standby.control("(physical-recovery-replay)")
+                check_bits(standby, 0)
+                expected = pair(small)
+                assert expected == [["2"], ["3"], ["4"]]
+                with closing(Connection(standby.port)) as reader:
+                    assert reader.query(small) == expected
+
+                # Even an all-frozen claim may be wrong. Check the source
+                # index-only plan and restart during the map-only terminal.
+                pair("CHECKPOINT")
+                for server in (source, standby):
+                    server.control(f"(physical-test-corrupt-visibility {node} 0 3)")
+                assert images("VACUUM (DISABLE_PAGE_SKIPPING 'TrUe') repairs") == (1, 0, 0, 0)
+                check_bits(source, 0)
+                assert any("Index Only Scan" in line for [line] in pair.local.query("EXPLAIN " + small))
+                assert pair(small) == expected
+                target = receive(source, standby)
+                crash_at(standby, "after-redo", "maintenance")
+                check_standby(standby, target, [expected], [small])
+                check_bits(standby, 0)
+                for holder in (local, remote):
+                    assert holder.query(small) == [["1"], ["2"], ["3"], ["4"]]
+                    holder.query("COMMIT")
+
+            # Exercise the full-image and anchored compact heap encodings.
+            # Both update the same map with the surviving index entries.
+            pair("DELETE FROM repairs WHERE id%16=0")
+            maps, full, _, _ = images(repair)
+            assert maps and full
+            pair("DELETE FROM repairs WHERE id%16=1")
+            source.control("(setf *vacuum-track-page-anchors-p* t)")
+            maps, _, compact, terminal = images(repair)
+            assert maps and compact and terminal
+            target = receive(source, standby)
+            crash_at(standby, "after-progress", "maintenance", terminal)
+            expected = [pair(small), pair(totals)]
+            check_standby(standby, target, expected, [small, totals])
+            for server in (source, standby):
+                check_bits(server, 3)
+        pair("DROP TABLE repairs")
+        print(f"PASS visibility repair, stale replica and primary, full and compact redo, {pair.count} paired statements",
+              flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--postgres-bin", type=Path, required=True)
@@ -186,6 +282,7 @@ def main():
     if not __debug__:
         parser.error("checks require Python assertions")
     with c_server(args.postgres_bin.resolve()) as port:
+        visibility_scenario(port)
         for cut in ("after-redo", "after-progress"):
             reset_scenario(port, cut)
         for cut in CUTS:
