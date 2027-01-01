@@ -521,23 +521,29 @@ XID lock.  Relation waiters are notified after the registrations are removed."
                 (progn (remhash key *on-conflict-row-locks*) nil))))))))
 
 (defun claim-on-conflict-row-lock (relfilenode block offnum xid)
-  ;; Return an active owner to wait for, or record ownership until XID release.
-  ;; The caller waits only after dropping the storage locks used for arbitration.
+  "Claim the row for XID, returning NIL for a new or repeated claim.
+Otherwise return the active owner to wait for after dropping the storage locks.
+The owner map detects repeat claims. The per-XID list is an undo stack,
+so reclaiming a row must leave its original savepoint position intact."
   (sb-thread:with-mutex (*on-conflict-row-lock-mutex*)
     (let* ((key (list relfilenode block offnum))
            (owner (gethash key *on-conflict-row-locks*)))
-      (if (and owner (/= owner xid) (xid-active-p owner)) owner
-          (progn
-            (setf (gethash key *on-conflict-row-locks*) xid)
-            (pushnew key (gethash xid *on-conflict-xid-row-locks*) :test #'equal)
-            nil)))))
+      (cond ((eql owner xid) nil)
+            ((and owner (xid-active-p owner)) owner)
+            (t
+             (sb-sys:without-interrupts
+               (push key (gethash xid *on-conflict-xid-row-locks*))
+               (setf (gethash key *on-conflict-row-locks*) xid))
+             nil)))))
 
 (defun on-conflict-row-lock-checkpoint (xid)
   (sb-thread:with-mutex (*on-conflict-row-lock-mutex*)
     (gethash xid *on-conflict-xid-row-locks*)))
 
-(defun restore-on-conflict-row-locks (xid checkpoint)
-  "Discard ON CONFLICT claims made after CHECKPOINT without releasing older claims."
+(defun release-on-conflict-row-locks (xid &optional checkpoint)
+  "Release XID's claims back to a savepoint, or all claims at transaction end.
+An inactive XID's rows can already belong to a successor. Only remove
+entries that still name XID as owner."
   (when xid
     (sb-thread:with-mutex (*on-conflict-row-lock-mutex*)
       (sb-sys:without-interrupts
@@ -549,13 +555,6 @@ XID lock.  Relation waiters are notified after the registrations are removed."
             (setf (gethash xid *on-conflict-xid-row-locks*) checkpoint)
             (remhash xid *on-conflict-xid-row-locks*)))))
   (values))
-
-(defun release-on-conflict-row-locks (xid)
-  (sb-thread:with-mutex (*on-conflict-row-lock-mutex*)
-    (dolist (key (gethash xid *on-conflict-xid-row-locks*))
-      (when (eql xid (gethash key *on-conflict-row-locks*))
-        (remhash key *on-conflict-row-locks*)))
-    (remhash xid *on-conflict-xid-row-locks*)))
 
 (defun release-xid (xid &optional backend)
   "Release XID and wake transaction waiters after its registrations are gone.

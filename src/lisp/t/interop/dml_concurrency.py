@@ -156,6 +156,45 @@ def false_where_lock(port, native, base, socket, operation, release):
         cleanup(peers, admin, pool, pending)
 
 
+def repeated_claim_savepoint(port, native, base, socket):
+    """Retry a prior claim in a subtransaction and release only its new lock."""
+    writer, mutation, admin = peers = [QueryConnection(port, "dml-repeated-claim") for _ in range(3)]
+    pool = ThreadPoolExecutor(max_workers=1)
+    pending = []
+    try:
+        reset(admin, [(1, 10), (2, 20)])
+        writer.query("BEGIN")
+        claim = " ON CONFLICT(id) DO UPDATE SET v=excluded.v WHERE false RETURNING id"
+        first = writer.observe("INSERT INTO dml_concurrent VALUES(1,99)" + claim)
+        writer.query("SAVEPOINT s")
+        again = writer.observe("INSERT INTO dml_concurrent VALUES(1,99),(2,99),(1,99),(2,99)" + claim)
+        assert first == again and again[0] == "rows" and again[3] == ["INSERT 0 0"], (first, again)
+        mutation.query("BEGIN")
+
+        def waiting_update(key):
+            sql = f"UPDATE dml_concurrent SET v=v+1 WHERE id={key} RETURNING id,v"
+            future = pool.submit(mutation.observe, sql)
+            pending.append((future, mutation))
+            wait_for_lock(admin, future, mutation.backend_pid, native, base, socket)
+            return future
+
+        later = waiting_update(2)
+        writer.query("ROLLBACK TO s")
+        released = later.result(timeout=20)
+        assert released[0] == "rows" and released[2] == [["2", "21"]], released
+        earlier = waiting_update(1)
+        writer.query("COMMIT")
+        retained = earlier.result(timeout=20)
+        assert retained[0] == "rows" and retained[2] == [["1", "11"]], retained
+        mutation.query("COMMIT")
+        actual = rows(admin)
+        assert actual == [["1", "11"], ["2", "21"]], actual
+        clean_registry(native, base, socket)
+        return again, released, retained, actual
+    finally:
+        cleanup(peers, admin, pool, pending)
+
+
 def delete_recheck(port, native, base, socket, kind, queued=False):
     writer, mutation, admin = peers = [QueryConnection(port, "dml-delete-recheck") for _ in range(3)]
     pool = ThreadPoolExecutor(max_workers=1)
@@ -405,7 +444,8 @@ def check(reference, native, base, socket):
     cases += [(f"constraint-wait-{kind}-{optional}", added_constraint_wait, (definition, optional))
               for kind, definition in (("check", "CHECK (v>0)"), ("unique", "UNIQUE(v)"))
               for optional in (False, True)]
-    cases += [("row-lock-cancel", cancel_row_lock, ()),
+    cases += [("repeated-claim-savepoint", repeated_claim_savepoint, ()),
+              ("row-lock-cancel", cancel_row_lock, ()),
                ("opposite-lock-timeout", opposite_lock_wait, (True,)),
                ("opposite-lock-deadlock", opposite_lock_wait, (False,)),
                ("opposite-lock-configured-deadlock", opposite_lock_wait, (False, 50))]

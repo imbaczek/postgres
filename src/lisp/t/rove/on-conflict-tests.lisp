@@ -233,6 +233,37 @@
            (pg-error (condition) (setf caught condition)))
          (rove:ok (and caught (string= "42P09" (pg-error-sqlstate caught))))))))
 
+(cl-spec:defproperty conflict-claims-follow-savepoints
+    ((kept (range integer 1 32)) (added (range integer 1 48)) (slot (range integer 1 32)))
+  (:about claim-on-conflict-row-lock)
+  (:trials (:normal 128))
+  (let ((*on-conflict-row-locks* (make-hash-table :test #'equal))
+        (*on-conflict-xid-row-locks* (make-hash-table :test #'eql))
+        (*active-xids* '(11 12)))
+    (flet ((claim (block xid) (claim-on-conflict-row-lock 100 block slot xid)))
+      (and (loop for i below kept always (null (claim i 11)))
+           (let ((checkpoint (on-conflict-row-lock-checkpoint 11)))
+             (and (loop for i downfrom (1- kept) to 0 always (null (claim i 11)))
+                  (eq checkpoint (on-conflict-row-lock-checkpoint 11))
+                  (loop for i from kept below (+ kept added) always (null (claim i 11)))
+                  (loop for i below (+ kept added)
+                        always (and (null (claim i 11)) (eql 11 (claim i 12))))
+                  (= (+ kept added) (length (on-conflict-row-lock-checkpoint 11)))
+                  (progn (release-on-conflict-row-locks 11 checkpoint)
+                         (eq checkpoint (on-conflict-row-lock-checkpoint 11)))
+                  (loop for i below kept always (eql 11 (claim i 12)))
+                  (loop for i from kept below (+ kept added) always (null (claim i 12)))
+                  (progn (release-on-conflict-row-locks 11)
+                         (= added (hash-table-count *on-conflict-row-locks*)))
+                  (loop for i from kept below (+ kept added)
+                        always (eql 12 (on-conflict-row-lock-owner 100 i slot 11)))
+                  (progn (release-on-conflict-row-locks 12)
+                         (zerop (hash-table-count *on-conflict-row-locks*)))
+                  (zerop (hash-table-count *on-conflict-xid-row-locks*))))))))
+
+(rove:deftest repeated-conflict-claims-survive-savepoint-rollback
+    (unit-check-property 'conflict-claims-follow-savepoints :seed 3628))
+
 (rove:deftest on-conflict-row-lock-lifetime
     (let ((*on-conflict-row-locks* (make-hash-table :test #'equal))
           (*on-conflict-xid-row-locks* (make-hash-table :test #'eql))

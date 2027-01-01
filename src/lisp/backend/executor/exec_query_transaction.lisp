@@ -28,7 +28,7 @@
               (copy-tree (backend-savepoint-role-changes checkpoint)))
         (restore-maintenance-savepoint backend (backend-savepoint-maintenance-checkpoint checkpoint))
         (restore-backend-savepoint-logical-state backend checkpoint)
-        (restore-on-conflict-row-locks
+        (release-on-conflict-row-locks
          (backend-xid backend) (backend-savepoint-conflict-row-checkpoint checkpoint))
         (restore-foreign-key-savepoint-state backend (backend-savepoint-foreign-key-state checkpoint))
         (restore-savepoint-relation-access backend (backend-savepoint-relation-access-checkpoint checkpoint))

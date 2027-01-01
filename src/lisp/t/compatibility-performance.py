@@ -77,10 +77,12 @@ def pairs(peers):
 
 
 def upsert(peers):
+    count = args.upsert_rows
     for label, column, action, seed, index in (
         ("int-nothing", "int", "(id) DO NOTHING", True, ""),
         ("bigint-update", "bigint", "(id) DO UPDATE SET amount=excluded.amount", True, ""),
         ("text-nothing", "varchar(127)", "(id) DO NOTHING", True, ""),
+        ("locked-only", "varchar(127)", "(id) DO UPDATE SET amount=excluded.amount WHERE false", True, ""),
         ("targetless", "int", "DO NOTHING", True, ""),
         ("named", "bigint", "ON CONSTRAINT live_pkey DO NOTHING", True, ""),
         ("new-key", "int", "(id) DO NOTHING", False, ""),
@@ -91,7 +93,7 @@ def upsert(peers):
     ):
         group = targets(peers, new=bool(index))
         key = "'" + "v" * 120 + "'||i::text" if column.startswith("varchar") else "i"
-        insert = f"INSERT INTO live SELECT {key},{{}} FROM generate_series(1,4096) t(i)"
+        insert = f"INSERT INTO live SELECT {key},{{}} FROM generate_series(1,{count}) t(i)"
         stmt = insert.format(2) + (" WHERE true ON CONFLICT " + action if action else " WHERE true")
         for peer in group:
             primary = "" if index else "PRIMARY KEY"
@@ -103,8 +105,9 @@ def upsert(peers):
             if seed:
                 peer.db.query(insert.format(1))
             peer.measure(sample, label, stmt)
-            expected = 4096 if seed and "DO NOTHING" in action else 8192
-            assert peer.db.query("SELECT count(*),sum(amount) FROM live") == [["4096", str(expected)]]
+            unchanged = seed and ("DO NOTHING" in action or label == "locked-only")
+            expected = count if unchanged else 2 * count
+            assert peer.db.query("SELECT count(*),sum(amount) FROM live") == [[str(count), str(expected)]]
         for peer in group:
             peer.db.query("DROP TABLE live")
 
@@ -336,6 +339,7 @@ def options():
     parser.add_argument("--trial-first", action="store_true", help="reverse Lisp startup order")
     parser.add_argument("--samples", type=int, help="measured pairs in addition to the warmup")
     parser.add_argument("--extra-databases", type=int, default=0, help="extra databases for lookup tests")
+    parser.add_argument("--upsert-rows", type=int, choices=(1024, 4096, 16384), help="rows per upsert case")
     parsed = parser.parse_args()
     if parsed.samples is None:
         parsed.samples = WORKLOADS[parsed.workload][1]
@@ -343,6 +347,10 @@ def options():
         parser.error("--samples must be positive")
     if parsed.extra_databases and (parsed.workload != "databases" or parsed.p35 or parsed.extra_databases < 0):
         parser.error("extra database creation requires the databases workload and P36 or later")
+    if parsed.upsert_rows is not None and parsed.workload != "upsert":
+        parser.error("--upsert-rows requires the upsert workload")
+    if parsed.upsert_rows is None:
+        parsed.upsert_rows = 4096
     if not __debug__:
         parser.error("assertions are required for checking the results")
     return parsed
