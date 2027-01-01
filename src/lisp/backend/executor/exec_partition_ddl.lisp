@@ -217,16 +217,23 @@ Staging checks the name again after waiting for the relation gate."
 (defun check-partition-inheritance (parent child)
   "Match inherited checks by name and deparsed definition, as in
 MergeConstraintsIntoExisting. Attribute numbers can differ. The
-column map checks types and required NOT NULL constraints separately."
-  (dolist (check (pg-class-checks parent))
-    (let* ((name (getf check :name))
-           (local (find name (pg-class-checks child) :test #'string= :key (lambda (item) (getf item :name)))))
-      (unless (and local
-                   (string= (catalog-canonical-expression-sql (getf check :expression) parent)
-                            (catalog-canonical-expression-sql (getf local :expression) child)))
-        (ereport "42804" "child table ~s lacks a matching constraint ~s" (pg-class-name child) name))
-      (when (and (getf check :validated) (not (getf local :validated)))
-        (ereport "42P17" "constraint ~s of child table ~s is not valid" name (pg-class-name child))))))
+column map checks types and required NOT NULL constraints separately.
+Indexing child names once keeps wide ATTACH linear while retaining the first
+matching child entry and checking each canonical expression."
+  (let ((by-name (make-hash-table :test #'equal)))
+    (dolist (check (pg-class-checks child))
+      (let ((name (getf check :name)))
+        (unless (gethash name by-name)
+          (setf (gethash name by-name) check))))
+    (dolist (check (pg-class-checks parent))
+      (let* ((name (getf check :name))
+             (local (gethash name by-name)))
+        (unless (and local
+                     (string= (catalog-canonical-expression-sql (getf check :expression) parent)
+                              (catalog-canonical-expression-sql (getf local :expression) child)))
+          (ereport "42804" "child table ~s lacks a matching constraint ~s" (pg-class-name child) name))
+        (when (and (getf check :validated) (not (getf local :validated)))
+          (ereport "42P17" "constraint ~s of child table ~s is not valid" name (pg-class-name child)))))))
 
 (defun check-partition-attachment (transaction parent child)
   "Reject configurations whose dependencies cannot be inherited."
