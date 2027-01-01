@@ -2,6 +2,14 @@
 
 (in-package #:pg)
 
+(define-condition maintenance-permission-lost (error) ())
+
+(defun check-manual-maintenance-permission ()
+  "Abort this target if a grant changed during admission.
+Report the warning only after unwinding the relation gates and catalog lock."
+  (unless (role-may-maintain-relations-p)
+    (error 'maintenance-permission-lost)))
+
 (defun vacuum-data-oldest-xmin (&optional exclude-snapshot)
   "Return the data removal horizon from local activity and physical feedback.
 Exclude EXCLUDE-SNAPSHOT from the local horizon."
@@ -166,10 +174,10 @@ any changed summaries before releasing it."
 (defun vacuum-catalog-relation
     (table index-provider verify-function
      &key forced-oldest-xmin forced-freeze-cutoff after-page-function after-batch-function
-       fsync-function skip-busy-p autovacuum-age ordinary-autovacuum-p)
+       fsync-function skip-busy-p autovacuum-age ordinary-autovacuum-p (admit-function verify-function))
   "Vacuum one catalog relation and durably advance its relfrozenxid."
   (call-with-table-maintenance-locks
-   table index-provider verify-function
+   table index-provider admit-function
    (lambda (indexes)
      (let* (;; Only TID references require an LP_DEAD cleanup pass.
             (tid-indexes (remove-if-not #'index-bulk-delete-function indexes))
@@ -232,7 +240,8 @@ page counts toward the sample. A zero pd_upper is invalid here."
 
 (defun vacuum-toast-relation
     (table verify-function
-     &key forced-oldest-xmin forced-freeze-cutoff after-page-function after-batch-function fsync-function skip-busy-p autovacuum-age)
+     &key forced-oldest-xmin forced-freeze-cutoff after-page-function after-batch-function fsync-function skip-busy-p autovacuum-age
+       (admit-function verify-function))
   "Vacuum TABLE's owned TOAST heap and index, advancing its own freeze horizon.
 Capture the ownership and relfilenodes under the write lock, then lock the parent,
 TOAST heap, and index and revalidate them before work and catalog publication.
@@ -242,15 +251,15 @@ optional fsync runs after publication.  Forced horizons and callbacks are passed
 to the TOAST pass independently of the main relation."
   (let (toast parent-node heap-node index-node)
     (with-write-lock
-      (when verify-function (funcall verify-function))
+      (when admit-function (funcall admit-function))
       (setf toast (pg-class-toast table))
       (when toast
         (setf parent-node (pg-class-relfilenode table)
               heap-node (pg-toast-relfilenode toast)
               index-node (pg-toast-index-relfilenode toast))))
     (when toast
-      (labels ((verify-ownership ()
-                 (when verify-function (funcall verify-function))
+      (labels ((verify-ownership (&optional (verify verify-function))
+                 (when verify (funcall verify))
                  (unless (and (eq toast (pg-class-toast table))
                               (= parent-node (pg-class-relfilenode table))
                               (= heap-node (pg-toast-relfilenode toast))
@@ -258,7 +267,7 @@ to the TOAST pass independently of the main relation."
                    (ereport "55000" "TOAST relation changed while waiting for lock"))))
         (with-relation-maintenance-locks
             ((list parent-node heap-node index-node) :skip-busy-p skip-busy-p)
-          (with-write-lock (verify-ownership))
+          (with-write-lock (verify-ownership admit-function))
           (let* ((oldest-xmin (or forced-oldest-xmin (vacuum-data-oldest-xmin *current-snapshot*)))
                  (old-xid (or (pg-toast-relfrozenxid toast) +first-normal-xid+))
                  (cutoff (vacuum-compute-freeze-cutoff
@@ -300,16 +309,19 @@ Recollect the affected grant before scanning or publishing statistics."
         (heap-result nil))
     (loop repeat 16
           do (block retry
-               (flet ((verify ()
-                        (let ((current (admitted-partition-table table)))
-                          (unless (eq table current)
-                            (setf table current)
-                            (return-from retry)))))
+               (labels ((verify ()
+                          (let ((current (admitted-partition-table table)))
+                            (unless (eq table current)
+                              (setf table current)
+                              (return-from retry))))
+                        (admit ()
+                          (verify)
+                          (check-manual-maintenance-permission)))
                  (unless heap-result
                    (setf heap-result
                          (vacuum-catalog-relation table (lambda () (table-indexes table))
-                                                  #'verify :forced-freeze-cutoff cutoff)))
-                 (vacuum-toast-relation table #'verify :forced-freeze-cutoff cutoff)
+                                                  #'verify :admit-function #'admit :forced-freeze-cutoff cutoff)))
+                 (vacuum-toast-relation table #'verify :admit-function #'admit :forced-freeze-cutoff cutoff)
                  (return heap-result)))
           finally (ereport "40001" "relation changed repeatedly during VACUUM"))))
 

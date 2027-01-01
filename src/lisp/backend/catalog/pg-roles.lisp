@@ -4,6 +4,8 @@
 
 (defconstant +pg-read-all-stats-role-oid+ 3375)
 
+(defconstant +pg-maintain-role-oid+ 6337)
+
 (defun authentication-committed-role (user)
   (and *catalog* (gethash user (catalog-roles *catalog*))))
 
@@ -25,7 +27,7 @@
                                       (4571 "pg_execute_server_program")
                                       (4200 "pg_signal_backend")
                                       (4544 "pg_checkpoint")
-                                      (6337 "pg_maintain")
+                                      (,+pg-maintain-role-oid+ "pg_maintain")
                                       (4550 "pg_use_reserved_connections")
                                       (6304 "pg_create_subscription")
                                       (6392 "pg_signal_autovacuum_worker"))
@@ -93,6 +95,17 @@
     (values (cond (role (pg-role-oid role))
                   ((equal name "postgres") +bootstrap-role-oid+))
             (if role (pg-role-superuser-p role) (equal name "postgres")))))
+
+(defun role-may-maintain-relations-p ()
+  "Check the current SQL role under catalog exclusion.
+All supported databases and relations belong to the bootstrap role.
+MAINTAIN is available through pg_maintain. SET-only grants do not count."
+  (multiple-value-bind (user superuser-p) (sql-current-role-identity)
+    (or superuser-p (eql user +bootstrap-role-oid+)
+        (and user
+             (let ((memberships (sql-role-memberships)))
+               (or (sql-role-membership-p user +bootstrap-role-oid+ :usage memberships)
+                   (sql-role-membership-p user +pg-maintain-role-oid+ :usage memberships)))))))
 
 (defun current-user-name ()
   (if *backend* (backend-startup-user *backend*) "postgres"))

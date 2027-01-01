@@ -40,16 +40,5 @@
 (defun exec-vacuum (stream ast)
   (when (or (backend-explicit *backend*) (backend-implicit-query-block *backend*))
     (ereport "25001" "VACUUM cannot run inside a transaction block"))
-  (multiple-value-bind (targets only-partitions)
-      (resolve-maintenance-tables ast)
-    (dolist (name only-partitions)
-      (send-notice stream
-                   (format nil "VACUUM ONLY of partitioned table ~s has no effect" name)
-                   "WARNING" "01000"))
-    (if (getf ast :full-p)
-        (dolist (original targets)
-          (vacuum-statement-relation stream original ast))
-        (with-maintenance-field-batch
-          (dolist (original targets)
-            (vacuum-statement-relation stream original ast)))))
+  (map-maintenance-targets stream ast (lambda (table) (vacuum-statement-relation stream table ast)))
   (send-command-complete stream "VACUUM"))

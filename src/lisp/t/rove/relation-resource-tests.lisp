@@ -644,6 +644,94 @@
         do (sleep 0.005))
   (error "fixture request did not reserve ownership and enter the wait queue"))
 
+(defun maintenance-test-responses (sql)
+  "Exercise the executor below the independent restricted-login SQL gate."
+  (let ((ast (first (parse-statements sql))))
+    (nth-value 1
+               (call-with-logical-ddl-response-collection
+                (lambda ()
+                  (ecase (getf ast :type)
+                    (:vacuum (exec-vacuum nil ast))
+                    (:analyze (exec-analyze nil ast))))))))
+
+(defun install-maintenance-test-tree (db)
+  (let* ((bound (make-partition-bound :parent-oid 7100 :attnum 1 :oid 7101 :name "leaf"
+                                      :lower 0 :upper 10))
+         (columns (vector (make-pg-column :attnum 1 :name "id" :type :int8)))
+         (parent (make-pg-class :oid 7100 :name "tree" :row-type-oid 7102 :columns columns
+                                :partitioning (build-range-descriptor 7100 1 :int8 1 (list bound))))
+         (leaf (make-pg-class :oid 7101 :name "leaf" :columns columns
+                              :relfilenode 7101 :partition-bound bound)))
+    (setf (gethash "tree" (database-tables db)) parent
+          (gethash "leaf" (database-tables db)) leaf)))
+
+(rove:deftest denied-partition-maintenance-never-reserves-a-gate
+    (call-with-relation-resource-fixture
+     (lambda ()
+       (with-test-catalog (db)
+         (install-maintenance-test-tree db)
+         (let ((role (make-pg-role :oid 30001 :name "reader" :login-p t
+                                   :memberships '((40001 6337 30001 10 nil nil t)))))
+           (setf (gethash "reader" (catalog-roles *catalog*)) role
+                 (backend-startup-user *backend*) "reader")
+           (dolist (command '("ANALYZE" "VACUUM" "VACUUM FULL" "VACUUM ANALYZE"))
+             (let* ((analyze-p (equal command "ANALYZE"))
+                    (operation (if analyze-p "analyze" "vacuum"))
+                    (tag (string-upcase operation)))
+               (dolist (only-p '(nil t))
+                 (let* ((sql (format nil "~a ~:[~;ONLY ~]tree" command only-p))
+                        (responses (maintenance-test-responses sql))
+                        (expected (loop for name in (if only-p '("tree") '("tree" "leaf"))
+                                        collect (format nil "permission denied to ~a \"~a\", skipping it"
+                                                        operation name))))
+                   (when (and only-p (not analyze-p))
+                     (setf expected (append expected '("VACUUM ONLY of partitioned table \"tree\" has no effect"))))
+                   (rove:ok (equal (append (mapcar (lambda (text)
+                                                     (list :notice nil text "WARNING" "01000" nil nil)) expected)
+                                           (list (list :command-complete nil tag)))
+                                   responses))))))
+           (rove:ok (equal '(0 0) (multiple-value-list (relation-resource-footprint)))))))
+     :objects 0 :owners 0))
+
+(rove:deftest maintenance-rechecks-a-revocation-after-gate-wait
+    (dolist (command '("ANALYZE" "VACUUM" "VACUUM FULL" "VACUUM ANALYZE" "ANALYZE ONLY"))
+      (call-with-relation-resource-fixture
+       (lambda ()
+         (with-test-catalog (db)
+           (let* ((catalog *catalog*)
+                  (role (make-pg-role :oid 30001 :name "reader" :login-p t
+                                      :memberships '((40001 6337 30001 10 nil t nil))))
+                  (name (if (equal command "ANALYZE ONLY") "tree" "leaf"))
+                  (sql (format nil "~a ~a" command name))
+                  (operation (if (char= (char command 0) #\A) "analyze" "vacuum"))
+                  (token (acquire-relation-build-locks '(7101) 11 t))
+                  (responses nil))
+             (install-maintenance-test-tree db)
+             (setf (gethash "reader" (catalog-roles catalog)) role
+                   (backend-startup-user *backend*) "reader")
+             (unwind-protect
+                  (call-with-relation-resource-waiter
+                   (lambda ()
+                     (let ((*catalog* catalog))
+                       (setf responses (maintenance-test-responses sql))))
+                   (lambda (worker outcome)
+                     (await-relation-resource-request)
+                     (with-write-catalog-locks
+                       (let ((revoked (copy-pg-role role)))
+                         (setf (pg-role-memberships revoked) nil
+                               (gethash "reader" (catalog-roles catalog)) revoked)))
+                     (release-relation-build-locks '(7101) token)
+                     (setf token nil)
+                     (sb-thread:join-thread worker :timeout 5 :default :timeout)
+                     (rove:ok (eq :returned (car outcome)))
+                     (rove:ok (equal (list (list :notice nil
+                                                 (format nil "permission denied to ~a \"~a\", skipping it" operation name)
+                                                 "WARNING" "01000" nil nil)
+                                           (list :command-complete nil (string-upcase operation)))
+                                     responses))
+                     (rove:ok (equal '(0 0) (multiple-value-list (relation-resource-footprint))))))
+               (when token (release-relation-build-locks '(7101) token)))))))))
+
 (rove:deftest relation-resource-mixed-request-keeps-both-modes-after-wait
     (call-with-relation-resource-fixture
      (lambda ()

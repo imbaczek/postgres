@@ -52,7 +52,9 @@ worker skips busy heaps and yields to a waiter after deadlock_timeout."
     (call-with-analyze-lock
      node
      (lambda ()
-       (let ((current (with-write-lock (admitted-partition-table table))))
+       (let ((current (with-catalog-read-lock
+                        (check-manual-maintenance-permission)
+                        (admitted-partition-table table))))
          (with-registered-table (current registered-node xid :read)
            (analyze-locked-relation current registered-node)))))))
 
@@ -61,6 +63,7 @@ worker skips busy heaps and yields to a waiter after deadlock_timeout."
   (with-catalog-read-lock
     (let ((parent (find-table-by-oid oid)))
       (when (and parent (pg-class-partitioning parent))
+        (check-manual-maintenance-permission)
         (let* ((children (partition-children parent))
                (dependencies (mapcar #'capture-maintenance-owner children))
                (readers (loop for child in children
@@ -114,9 +117,11 @@ descriptor after those readers and maintenance gates are released."
                       (with-relation-maintenance-locks (gates :kind :analyze)
                         (with-registered-relation-access
                             (registered xid :read) readers
-                            (unless (partition-analyze-capture-current-p
-                                     parent children dependencies)
-                              (return-from retry))
+                            (progn
+                              (unless (partition-analyze-capture-current-p
+                                       parent children dependencies)
+                                (return-from retry))
+                              (check-manual-maintenance-permission))
                           (unless (with-catalog-read-lock
                                     (partition-parent-analyze-needed-p parent children))
                             (return-from analyze-partitioned-relation nil))
@@ -137,26 +142,50 @@ not wait for this snapshot because the scan reads the heap directly."
   (let ((*concurrent-index-snapshot-safe-p* t))
     (begin-statement-snapshot *backend* (backend-command-id *backend*) registration)))
 
-(defun resolve-maintenance-tables (ast)
-  "Validate targets and return named ONLY parents separately for VACUUM warnings."
-  (with-write-lock
-    (let ((targets nil)
-          (only-partitions nil))
-      (loop for reference in (cons (getf ast :table) (getf ast :other-tables))
-            for only-p in (getf ast :only-flags)
-            for table = (resolve-table-or-error reference t)
-            do (when (and only-p (pg-class-partitioning table))
-                 (push (pg-class-name table) only-partitions))
-               (setf targets
-                     (nconc targets
-                            (if (and (pg-class-partitioning table) (not only-p))
-                                (cons table (partition-children table))
-                                (list table)))))
-      (values targets (nreverse only-partitions)))))
+(defun maintenance-permission-warning (operation name)
+  (format nil "permission denied to ~a \"~a\", skipping it" operation name))
+
+(defun resolve-maintenance-tables (ast operation)
+  "Check each named and expanded target before requesting its relation gates.
+Collect warnings here so that no client I/O occurs under catalog exclusion."
+  (with-catalog-read-lock
+    (let ((targets nil) (warnings nil))
+      (flet ((consider (table)
+               (if (role-may-maintain-relations-p)
+                   (push table targets)
+                   (push (maintenance-permission-warning operation (pg-class-name table))
+                         warnings))))
+        (loop for reference in (cons (getf ast :table) (getf ast :other-tables))
+              for only-p in (getf ast :only-flags)
+              for table = (resolve-table-or-error reference t)
+              do (consider table)
+                 (when (pg-class-partitioning table)
+                   (cond ((not only-p) (mapc #'consider (partition-children table)))
+                         ((eq (getf ast :type) :vacuum)
+                          (push (format nil "VACUUM ONLY of partitioned table ~s has no effect"
+                                        (pg-class-name table)) warnings))))))
+      (values (nreverse targets) (nreverse warnings)))))
+
+(defun map-maintenance-targets (stream ast function)
+  "Process each authorized target, skipping a concurrent revocation.
+FULL publishes rewritten storage separately for each relation."
+  (let ((operation (if (eq (getf ast :type) :vacuum) "vacuum" "analyze")))
+    (multiple-value-bind (targets warnings) (resolve-maintenance-tables ast operation)
+      (dolist (message warnings) (send-notice stream message "WARNING"))
+      (flet ((apply-targets ()
+               (dolist (table targets)
+                 (handler-case (funcall function table)
+                   (maintenance-permission-lost ()
+                     (send-notice stream (maintenance-permission-warning operation (pg-class-name table))
+                                  "WARNING"))))))
+        (if (getf ast :full-p)
+            (apply-targets)
+            (with-maintenance-field-batch (apply-targets)))))))
 
 (defun current-maintenance-table (original)
   "Refresh the descriptor by identity after an earlier target or concurrent DDL."
-  (with-write-lock
+  (with-catalog-read-lock
+    (check-manual-maintenance-permission)
     (let ((current (lookup-table-by-name (pg-class-name original)))
           (oid (pg-class-oid original)))
       (if (and current (= (pg-class-oid current) oid))
@@ -170,12 +199,11 @@ not wait for this snapshot because the scan reads the heap directly."
                "WARNING" "42P01"))
 
 (defun exec-analyze (stream ast)
-  (with-maintenance-field-batch
-    (dolist (original (resolve-maintenance-tables ast))
-      (let ((table (current-maintenance-table original)))
-        (if table
-            (if (pg-class-partitioning table)
-                (analyze-partitioned-relation table)
-                (analyze-relation table))
-            (warn-vanished-maintenance-table stream original "analyze")))))
+  (map-maintenance-targets
+   stream ast
+   (lambda (original)
+     (let ((table (current-maintenance-table original)))
+       (cond ((null table) (warn-vanished-maintenance-table stream original "analyze"))
+             ((pg-class-partitioning table) (analyze-partitioned-relation table))
+             (t (analyze-relation table))))))
   (send-command-complete stream "ANALYZE"))
