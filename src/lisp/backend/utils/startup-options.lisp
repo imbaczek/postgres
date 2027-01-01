@@ -185,25 +185,14 @@ Resolve authentication paths after all settings sources have been applied."
          (path (if explicit (startup-absolute-config-path explicit)
                    (merge-pathnames "postgresql.conf" directory)))
          (settings (startup-default-settings directory)))
-    (when (or explicit (probe-file path))
-      (startup-read-config path settings))
-    (when (gethash "data_directory" overrides)
-      (setf (gethash "data_directory" settings)
-            (list :value (startup-normalize-setting "data_directory"
-                                                    (gethash "data_directory" overrides))
-                  :source :command-line)))
-    (setf directory (namestring (directory-pathname (startup-setting-value settings "data_directory"))))
-    (let* ((auto-path (merge-pathnames "postgresql.auto.conf" (or reload-directory directory)))
-           (auto-settings (make-hash-table :test #'equal)))
-      (when (probe-file auto-path)
-        (startup-read-config auto-path auto-settings)
-        (when (gethash "data_directory" auto-settings)
-          (error "data_directory is not allowed in postgresql.auto.conf"))
-        (maphash (lambda (name entry) (setf (gethash name settings) entry)) auto-settings)))
+    (startup-read-config (when (or explicit (probe-file path)) path) settings
+                         :load-auto t :reload-directory reload-directory
+                         :directory-override (gethash "data_directory" overrides))
     (maphash (lambda (name value)
                (setf (gethash name settings)
                      (list :value (startup-normalize-setting name value) :source :command-line)))
              overrides)
+    (setf directory (namestring (directory-pathname (startup-setting-value settings "data_directory"))))
     ;; SelectConfigFiles fixes both location GUCs with PGC_S_OVERRIDE.
     (setf (getf (gethash "data_directory" settings) :value) directory
           (getf (gethash "data_directory" settings) :source) :override)

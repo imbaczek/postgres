@@ -205,11 +205,11 @@ Follow symlinks, but reject special files without blocking the reload gate."
              (setf success t)))
       (unless success (sb-posix:close fd)))))
 
-(defun startup-apply-config-line (name value path number table depth)
+(defun startup-collect-config-line (name value path number table depth)
   (cond
     ((member name '("include" "include_if_exists") :test #'string=)
-     (startup-read-config (startup-include-path value path) table (1+ depth)
-                          (string= name "include_if_exists")))
+     (startup-collect-config (startup-include-path value path) table (1+ depth)
+                             (string= name "include_if_exists")))
     ((string= name "include_dir")
      (let ((directory (uiop:ensure-directory-pathname (startup-include-path value path))))
        (unless (uiop:directory-exists-p directory)
@@ -217,17 +217,20 @@ Follow symlinks, but reject special files without blocking the reload gate."
        (dolist (file (sort (uiop:directory-files directory) #'string< :key #'file-namestring))
          (when (and (equal (pathname-type file) "conf")
                     (not (char= (char (file-namestring file) 0) #\.)))
-           (startup-read-config file table (1+ depth))))))
+           (startup-collect-config file table (1+ depth))))))
     (t
+     ;; Reject unknown names now so the table is bounded by the supported GUCs.
+     (unless (find-startup-setting name) (error "unrecognized configuration parameter ~s" name))
      (setf (gethash name table)
-           (list :value (startup-normalize-setting name value)
+           (list :value value
                  :source :file :sourcefile (namestring path) :sourceline number)))))
 
-(defun startup-read-config (path table &optional (depth 0) optional)
-  "Apply includes in lexical order, retaining each assignment's file and line."
+(defun startup-collect-config (path table &optional (depth 0) optional)
+  "Parse every line, retaining just the last assignment for each folded name.
+Validate values after expanding includes and collecting postgresql.auto.conf."
   (when (> depth 10) (error "configuration include depth exceeds 10"))
   (unless (probe-file path)
-    (if optional (return-from startup-read-config table)
+    (if optional (return-from startup-collect-config table)
         (error "configuration file does not exist: ~a" path)))
   (setf path (startup-absolute-config-path path))
   (with-open-stream (stream (startup-open-config path))
@@ -235,7 +238,39 @@ Follow symlinks, but reject special files without blocking the reload gate."
           do (handler-case
                  (multiple-value-bind (name value) (startup-config-line line)
                    (when name
-                     (startup-apply-config-line name value path number table depth)))
+                     (startup-collect-config-line name value path number table depth)))
                (error (condition)
                  (error "~a:~d: ~a" path number condition)))))
   table)
+
+(defun startup-normalize-file-entry (name entry)
+  (handler-case
+      (setf (getf entry :value) (startup-normalize-setting name (getf entry :value)))
+    (error (condition)
+      (error "~a:~d: ~a" (getf entry :sourcefile) (getf entry :sourceline) condition)))
+  entry)
+
+(defun startup-read-config (path settings &key load-auto reload-directory directory-override)
+  "Merge file settings using ProcessConfigFileInternal's last-assignment rule.
+Resolve data_directory first to find postgresql.auto.conf. A command-line
+override does not excuse an invalid winning file assignment."
+  (let ((entries (make-hash-table :test #'equal)))
+    (when path (startup-collect-config path entries))
+    (let ((entry (gethash "data_directory" entries)))
+      (when entry
+        (setf (gethash "data_directory" settings)
+              (startup-normalize-file-entry "data_directory" entry))
+        (remhash "data_directory" entries)))
+    (when load-auto
+      (let ((directory (or (when directory-override
+                             (startup-normalize-setting "data_directory" directory-override))
+                           (startup-setting-value settings "data_directory"))))
+        (startup-collect-config (merge-pathnames "postgresql.auto.conf"
+                                                 (or reload-directory (directory-pathname directory)))
+                                entries 0 t)
+        (when (gethash "data_directory" entries)
+          (error "data_directory is not allowed in postgresql.auto.conf"))))
+    (maphash (lambda (name entry)
+               (setf (gethash name settings) (startup-normalize-file-entry name entry)))
+             entries))
+  settings)

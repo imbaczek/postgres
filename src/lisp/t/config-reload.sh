@@ -43,11 +43,23 @@ wait_setting() {
 test_debug_start_server "$LOG" -p "$PORT" -D "$TMP/data"
 test_wait_owned_sql_server "$SRV" "$PORT" psql 900 || fail "server did not start"
 
-printf 'checkpoint_timeout = 61\n' > "$TMP/data/postgresql.conf"
+printf 'CHECKPOINT_TIMEOUT = bad\ncheckpoint_timeout = 61\n' > "$TMP/data/postgresql.conf"
 [ "$(query 'SELECT pg_reload_conf()')" = t ] || fail "SQL reload request failed"
 wait_setting 61s
 
-printf 'checkpoint_timeout = 62\n' > "$TMP/data/postgresql.conf"
+printf 'checkpoint_timeout = 63\nCheckpoint_Timeout = bad\n' > "$TMP/data/postgresql.conf"
+[ "$(query 'SELECT pg_reload_conf()')" = t ] || fail "SQL reload request failed"
+i=0
+until grep -Fq 'configuration reload failed:' "$LOG"; do
+    i=$((i + 1))
+    [ "$i" -lt 100 ] || fail "invalid winning value was not rejected"
+    sleep 0.1
+done
+grep -Fq 'postgresql.conf:2:' "$LOG" || fail "wrong failure location"
+[ "$(query 'SHOW checkpoint_timeout')" = 61s ] || fail "invalid reload changed setting"
+
+printf "CHECKPOINT_TIMEOUT = bad\ninclude = 'override.conf'\n" > "$TMP/data/postgresql.conf"
+printf 'checkpoint_timeout = 62\n' > "$TMP/data/override.conf"
 "$BASE/bin/pg_ctl" reload -D "$TMP/data" || fail "pg_ctl reload request failed"
 wait_setting 62s
 sleep 0.5
