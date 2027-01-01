@@ -190,6 +190,12 @@ Older catalog entries may have a row count without a page count."
   oid name increment start-value min-value max-value last-value called-p
   (definition-revision 0))
 
+(defparameter +sequence-relation-columns+
+  (vector (make-pg-column :attnum 1 :name "last_value" :type :int8 :notnull t)
+          (make-pg-column :attnum 2 :name "log_cnt" :type :int8 :notnull t)
+          (make-pg-column :attnum 3 :name "is_called" :type :bool :notnull t))
+  "Read-only tuple descriptor for pg_attribute and COPY column resolution.")
+
 (defstruct pg-publication
   oid name all-tables-p tables sequences generation
   (publish-actions '(:insert :update :delete :truncate)))

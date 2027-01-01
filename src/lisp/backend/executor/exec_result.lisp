@@ -52,18 +52,19 @@ END can be zero for a flush alone. Close STREAM if transmission fails."
   "Keep complete frames in BUFFER through USED until (DRAIN flush-p).
 STREAM and BUFFER name lexical variables. BUFFER may be allocated lazily.
 Drain before any other message to this stream and even on a later row error."
-  (let ((outer (gensym "OUTER")) (before (gensym "BEFORE")))
+  (let ((outer (gensym "OUTER")) (before (gensym "BEFORE"))
+                                 (end (gensym "END")) (flush (gensym "FLUSH")) (destination (gensym "DESTINATION")))
     `(let ((,used 0) (,outer *before-frontend-message*))
-       (labels ((,drain (flush-p)
+       (labels ((,drain (,flush)
                   ;; The writer closes on failure. Never retry a partially sent run.
                   (sb-sys:without-interrupts
-                    (let ((end ,used))
+                    (let ((,end ,used))
                       (setf ,used 0)
                       (sb-sys:allow-with-interrupts
-                        (write-frontend-frame-buffer ,stream ,buffer end flush-p)))))
-                (,before (destination)
-                  (when ,outer (funcall ,outer destination))
-                  (when (and (eq ,stream destination) (plusp ,used)) (,drain nil))))
+                        (write-frontend-frame-buffer ,stream ,buffer ,end ,flush)))))
+                (,before (,destination)
+                  (when ,outer (funcall ,outer ,destination))
+                  (when (and (eq ,stream ,destination) (plusp ,used)) (,drain nil))))
          (declare (dynamic-extent #',before))
          (when ,outer (funcall ,outer ,stream))
          (let ((*before-frontend-message* #',before))

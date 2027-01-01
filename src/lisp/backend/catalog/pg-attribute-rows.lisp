@@ -164,9 +164,9 @@ state. Give the executor its own vectors and list spine on every scan.")
        (lambda (name sequence)
          (declare (ignore name))
          (when (or (null relation-oid) (= relation-oid (pg-sequence-oid sequence)))
-           (loop for (column type) in '(("last_value" :int8) ("log_cnt" :int8) ("is_called" :bool))
-                 for number from 1
-                 do (push (sql-attribute-row (pg-sequence-oid sequence) column type number -1 t)
+           (loop for column across +sequence-relation-columns+
+                 do (push (sql-attribute-row (pg-sequence-oid sequence) (pg-column-name column)
+                                             (pg-column-type column) (pg-column-attnum column) -1 t)
                           rows))))
        (catalog-visible-sequences database))
       (setf rows (sort rows #'attribute-row-before-p))

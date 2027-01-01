@@ -2,24 +2,52 @@
 
 (in-package #:pg)
 
-(defun check-copy-column-list (ast)
-  "Check the declared list at execution. A query may repeat output labels."
-  (let ((names (getf ast :columns)))
-    (when (and names (/= (length names) (length (remove-duplicates names :test #'string=))))
-      (ereport "42701" "COPY column specified more than once"))))
-
-(defun copy-from-target (ast)
-  "Resolve the target and explicit input order without starting COPY."
+(defun copy-table-attributes (ast)
+  "Resolve a table COPY in the same order as DoCopy and CopyGetAttnums.
+The last value marks a view or sequence. Its descriptor is only for
+checking the column list and reporting the COPY protocol response."
   (with-write-lock
-    (let* ((table (resolve-table-or-error (getf ast :table) t))
-           (columns (pg-class-columns table))
-           (attnums (if (getf ast :columns)
-                        (resolve-attnums table (getf ast :columns))
-                        (loop for column across columns
-                              unless (pg-column-dropped-p column)
-                                collect (pg-column-attnum column)))))
-      (check-copy-column-list ast)
-      (values table columns attnums))))
+    (let ((reference (getf ast :table))
+          (from-p (eq :copy-from (getf ast :type))))
+      (multiple-value-bind (table other) (lookup-sql-relation reference)
+        (unless table
+          (cond ((null other) (missing-sql-relation reference))
+                ((pg-sequence-p other)
+                 (setf table (make-pg-class :oid (pg-sequence-oid other) :name (pg-sequence-name other)
+                                            :columns +sequence-relation-columns+)))
+                (t (ereport "42809" "cannot copy an index"))))
+        (let* ((columns (pg-class-columns table))
+               (attnums (if (getf ast :columns)
+                            (copy-column-attnums (getf ast :columns) table)
+                            (when from-p
+                              (loop for column across columns
+                                    unless (pg-column-dropped-p column) collect (pg-column-attnum column)))))
+               (system (sql-system-relation-definition (pg-class-oid table)))
+               (wrong-kind (or other (pg-class-view-definition table)
+                               (and system (char= (sql-system-relation-descriptor-kind system) #\v)))))
+          (when (and from-p system (not wrong-kind))
+            (ereport "0A000" "operation on read-only catalog relation is not supported"))
+          (when (and wrong-kind (not from-p))
+            (ereport "42809" "cannot copy from relation ~s" (pg-class-name table)))
+          (values table columns attnums wrong-kind))))))
+
+(defun copy-from-target (stream ast)
+  "Prepare the transfer before admitting a write. BeginCopyFrom sends
+the response and reads the binary header before CopyFrom rejects a view
+or sequence. No such descriptor may reach the INSERT path."
+  (multiple-value-bind (table columns attnums wrong-kind) (copy-table-attributes ast)
+    (let* ((options (getf ast :options))
+           (format (when options
+                     (prepare-copy-format options
+                                          (loop for n in attnums collect (pg-column-name (aref columns (1- n))))
+                                          :from-p t :table table)))
+           (binary-p (and format (eq (copy-format-kind format) :binary))))
+      (when wrong-kind
+        (send-copy-response stream #\G (length attnums) binary-p)
+        (when binary-p
+          (read-copy-binary-header (make-copy-binary-reader :next-frame (lambda () (read-copy-in-frame stream)))))
+        (ereport "42809" "cannot copy to relation ~s" (pg-class-name table)))
+      (values table columns attnums format binary-p))))
 
 (defun copy-input-row (columns attnums fields)
   "Convert supplied fields in input order before evaluating omitted defaults.
@@ -175,16 +203,11 @@ single-row insertion because they can observe previously inserted rows."
 
 (defun exec-copy-from-body (stream ast)
   "Import COPY rows under one command and validate references before reporting success."
-  (multiple-value-bind (table columns attnums) (copy-from-target ast)
-    (let* ((options (getf ast :options))
-           (format (when options
-                     (prepare-copy-format options
-                                          (loop for n in attnums collect (pg-column-name (aref columns (1- n))))
-                                          :from-p t :table table)))
-           (binary-p (and format (eq (copy-format-kind format) :binary)))
+  (multiple-value-bind (table columns attnums format binary-p) (copy-from-target stream ast)
+    (let* ((default (getf (getf ast :options) :default))
            (prepared (prepare-dml-column-defaults
                       (list :dml-type :insert :copy-from-p t :table table :columns columns :attnums attnums
-                            :copy-defaults-p (getf options :default))
+                            :copy-defaults-p default)
                       (list :type :insert)))
            (count 0))
       (call-with-dml-subqueries
@@ -202,7 +225,7 @@ single-row insertion because they can observe previously inserted rows."
              ;; use the INSERT publisher. It rechecks index readiness
              ;; under the writer leases before installing any tuples.
              (multiple-value-bind (eligible indexes)
-                 (when (and (not (getf options :default)) (null child-probes) (null *partition-routing*)
+                 (when (and (not default) (null child-probes) (null *partition-routing*)
                             (every #'inline-batch-column-p columns))
                    (inline-heap-insert-target-p prepared table xid t))
                (cond ((and eligible (null indexes))
@@ -280,32 +303,29 @@ drain the batch before a notice, an error or an oversized row."
           (array-p (copy-write-frame stream #\d #(93 10) :flush nil)))
     count))
 
-(defun prepare-copy-output-format (ast targets)
-  (let ((options (getf ast :options)))
-    (when options
-      (prepare-copy-format
-       options (loop for target in targets collect (getf target :name))
-       :table (when (and (getf options :force_quote) (getf ast :table) (getf ast :columns))
-                (with-write-lock
-                  (let ((relation (lookup-sql-relation (getf ast :table))))
-                    (when (pg-class-p relation) relation))))))))
-
 (defun exec-copy-to (stream ast)
   "Stream a SELECT plan's snapshot in the requested COPY format."
   ;; COPY opens the current hierarchy using the utility statement's
   ;; original snapshot, even after it waited for a new leaf to commit.
   (with-partition-plan-retry (check)
-    (let* ((plan (plan-select-query (getf ast :query)))
-           (targets (getf (query-plan-prepared plan) :targets)))
+    (let* ((table (when (getf ast :table) (copy-table-attributes ast)))
+           (plan (plan-select-query (getf ast :query)))
+           (prepared (query-plan-prepared plan))
+           (targets (getf prepared :targets))
+           (source (when table (getf prepared :table))))
       (flet ((copy-plan (registered)
-               ;; CopyGetAttnums accepts only declared columns in a table
-               ;; COPY. A query COPY can project system or whole-row values.
-               (loop for name in (getf ast :columns)
-                     for target in targets
-                     when (member (first (getf target :expr)) '(:tableoid :whole-row))
-                       do (ereport "42703" "column ~s does not exist" name))
-               (check-copy-column-list ast)
-               (let* ((format (prepare-copy-output-format ast targets))
+               ;; Reject a concurrent name replacement before CopyOutResponse.
+               ;; A query COPY can project system columns or repeat a label.
+               (when table
+                 (unless (and source (eql (pg-class-oid table) (pg-class-oid source)))
+                   (ereport "55000" "relation referenced by COPY statement has changed"))
+                 (when (and (getf ast :columns) (not (eq table source)))
+                   (copy-column-attnums (getf ast :columns) source)))
+               (let* ((options (getf ast :options))
+                      (format (when options
+                                (prepare-copy-format options
+                                                     (loop for target in targets collect (getf target :name))
+                                                     :table source)))
                       (kind (when format (copy-format-kind format))))
                  (when (eq kind :binary)
                    (validate-copy-binary-types (loop for target in targets collect (getf target :type)) nil))

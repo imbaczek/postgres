@@ -148,7 +148,7 @@
   ;; CopyGetAttnums checks duplicates during execution, after Parse and Bind.
   (let ((ast (first (parse-statements "COPY child (a,a) FROM STDIN"))))
     (rove:ok (equal '("a" "a") (getf ast :columns)))
-    (rove:ok (signals-sqlstate-p "42701" (check-copy-column-list ast)))))
+    (rove:ok (signals-sqlstate-p "42701" (copy-column-attnums (getf ast :columns) nil '("a"))))))
 
 (rove:deftest referenced-key-locks-share-wait-and-cancel
     (let* ((child (make-backend :xid 991001))

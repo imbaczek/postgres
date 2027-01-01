@@ -538,7 +538,7 @@
            (source (returning-test-table))
            (index (make-pg-index :relfilenode 24))
            (spec (list :table source :path (make-select-scan-path :kind :index-scan :index index)))
-           (prepared (list :table target :columns (pg-class-columns target)
+           (prepared (list :dml-type :insert :table target :columns (pg-class-columns target)
                            :insert-source-plan (%make-query-plan :prepared (list :relations (list spec)))))
            (names '(register-relation-accesses admitted-partition-table refresh-on-conflict-arbiters
                     revalidate-subquery-relations buf-nblocks))

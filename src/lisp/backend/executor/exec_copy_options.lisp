@@ -11,22 +11,33 @@
   (header 0)
   names force-quote force-not-null force-null force-array-p)
 
+(defun copy-column-attnums (requested table &optional output-names)
+  "CopyGetAttnums checks each name for duplicates before resolving the next.
+RESOLVE-ATTNUMS allows repetitions. For a query, use the first matching
+output label, since a SELECT can return multiple fields of the same name."
+  (let ((attnums nil))
+    (dolist (name requested (nreverse attnums))
+      (let ((number (if table
+                        (pg-column-attnum (resolve-column-or-error table name))
+                        (let ((index (position name output-names :test #'string=)))
+                          (unless index (ereport "42703" "column ~s does not exist" name))
+                          (1+ index)))))
+        (when (member number attnums)
+          (ereport "42701" "column ~s specified more than once" name))
+        (push number attnums)))))
+
 (defun copy-column-flags (value names table)
-  "Use positions in the transfer, even for reordered or dropped columns.
-A known column left out of the list is different from an unknown one."
+  "Resolve the whole FORCE list before testing transfer membership.
+Use positions in the transfer, even for reordered or dropped columns."
   (when value
     (let ((flags (make-array (length names) :element-type 'bit
                                             :initial-element (if (eq value :all) 1 0))))
       (unless (eq value :all)
-        (dolist (name value)
-          (let ((position (position name names :test #'string=)))
-            (unless position
-              (when (and table (find-column table name))
-                (ereport "42P10" "column ~s not referenced by COPY" name))
-              (ereport "42703" "column ~s does not exist" name))
-            (when (plusp (sbit flags position))
-              (ereport "42701" "column ~s specified more than once" name))
-            (setf (sbit flags position) 1))))
+        (loop for number in (copy-column-attnums value table names)
+              for name in value
+              for index = (if table (position name names :test #'string=) (1- number))
+              do (unless index (ereport "42P10" "column ~s not referenced by COPY" name))
+                 (setf (sbit flags index) 1)))
       flags)))
 
 (defun copy-option-byte (text option)

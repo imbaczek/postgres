@@ -125,6 +125,37 @@ def check_defaults(peers):
     assert paired(peers, "SELECT nextval('copy_ids')") == [["4"]]
 
 
+def check_column_lists(peers):
+    paired(peers, "CREATE TABLE copy_fields(a int, b int, c int)")
+    paired(peers, "ALTER TABLE copy_fields DROP COLUMN b")
+    paired(peers, "CREATE VIEW copy_projection AS SELECT c AS a FROM copy_fields")
+    paired(peers, "CREATE INDEX copy_fields_a ON copy_fields(a)")
+    paired(peers, "CREATE SEQUENCE copy_counter")
+    for direction in ("TO STDOUT", "FROM STDIN"):
+        for cols, state in (("a,a,b", "42701"), ("b,a,a", "42703"), ("a,a,tableoid", "42701"),
+                            ("a,tableoid,a", "42703"), ("a,copy_fields", "42703")):
+            compare(peers, f"COPY copy_fields({cols}) {direction}", error=state)
+    for direction, force in (("TO STDOUT", "FORCE_QUOTE"), ("FROM STDIN", "FORCE_NULL"),
+                             ("FROM STDIN", "FORCE_NOT_NULL")):
+        # Resolve the entire FORCE list before testing transfer membership.
+        for cols, state in (("c", "42P10"), ("c,c", "42701"), ("c,b", "42703"),
+                            ("a,a,b", "42701"), ("c,a,a", "42701")):
+            compare(peers, f"COPY copy_fields(a) {direction} (FORMAT csv, {force} ({cols}))", error=state)
+    for direction in ("FROM STDIN", "TO STDOUT"):
+        for target, state in (("copy_fields_a", "42809"), ("copy_counter", "42809"),
+                              ("copy_counter(last_value)", "42809"), ("copy_counter(b)", "42703"),
+                              ("copy_projection", "42809"), ("copy_projection(a,a)", "42701"),
+                              ("copy_projection(c)", "42703"), ("information_schema.tables(table_name)", "42809")):
+            compare(peers, f"COPY {target} {direction}", error=state)
+    compare(peers, "COPY copy_projection FROM STDIN BINARY", error="22P04")
+    compare(peers, "COPY copy_projection FROM STDIN BINARY", HEADER + TRAILER, error="42809")
+    compare(peers, "COPY (SELECT a, a FROM copy_projection) TO STDOUT CSV HEADER")
+    compare(peers, "COPY (SELECT a FROM copy_projection) TO STDOUT CSV FORCE QUOTE missing", error="42703")
+    paired(peers, "DROP VIEW copy_projection")
+    paired(peers, "DROP SEQUENCE copy_counter")
+    paired(peers, "DROP TABLE copy_fields")
+
+
 def check_errors(peers):
     for direction, option, state in (
             ("FROM STDIN", "DELIMITER '猫'", "0A000"),
@@ -191,6 +222,8 @@ def check_extended(peers):
             ("COPY missing_import FROM STDIN", (), [], None, "42P01"),
             ("COPY import_copy(id,id) FROM STDIN", (), [], None, "42701"),
             ("COPY import_copy(id,id) TO STDOUT", (), [], None, "42701"),
+            ("COPY import_copy(id,id,missing) TO STDOUT", (), [], None, "42701"),
+            ("COPY import_copy(id,id,missing) FROM STDIN", (), [], None, "42701"),
             ("COPY (SELECT $1::int) TO STDOUT", (23,), [b'2'], None, "42P02"),
             ("COPY (SELECT $1) TO STDOUT", (), [b'2'], None, "08P01")):
         requests = [parse(sql, types), describe(b"S"), bind([], args), describe(b"P"), execute()]
@@ -326,6 +359,7 @@ def check(peers):
     check_exports(peers)
     check_imports(peers)
     check_defaults(peers)
+    check_column_lists(peers)
     check_errors(peers)
     check_extended(peers)
     check_binary_and_json(peers)

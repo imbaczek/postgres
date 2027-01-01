@@ -199,6 +199,23 @@
 (rove:deftest copy-csv-rejects-split-scalars
     (unit-check-property 'copy-csv-quotes-cannot-join-utf8 :seed 3613))
 
+(rove:deftest copy-frame-batch-drains-only-its-own-stream
+    ;; Use plausible caller names that used to shadow the macro's locals.
+    (let ((*backend* nil) (end (string->bytes "AB")))
+      (uiop:with-temporary-file (:stream destination :direction :io :element-type '(unsigned-byte 8))
+        (with-frontend-frame-batch (destination end flush-p drain)
+          (setf flush-p 1)
+          (funcall *before-frontend-message* (make-broadcast-stream))
+          (rove:ok (= flush-p 1))
+          (funcall *before-frontend-message* destination)
+          (rove:ok (zerop flush-p))
+          (setf flush-p 2))
+        (file-position destination 0)
+        (let ((bytes (make-array 3 :element-type '(unsigned-byte 8))))
+          (rove:ok (= (read-sequence bytes destination) 3))
+          (rove:ok (equalp bytes (string->bytes "AAB")))
+          (rove:ok (null (read-byte destination nil nil)))))))
+
 (defun copy-test-messages (&rest messages)
   "Interpret a string as CopyData. A character or a pair specifies an
 explicit frontend message, so EOF and CopyDone remain distinct."
