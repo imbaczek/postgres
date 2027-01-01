@@ -492,24 +492,20 @@
            (event (logical-encode-change
                    (logical-test-change :insert 7 701 :new-values (vector 1 2 "valid"))))
            (crc (wal-crc32 event))
-           (spool (make-logical-spool))
-           (original (symbol-function 'logical-read-octets))
-           (reads 0))
+           (spool (make-logical-spool)))
       (unwind-protect
            (progn
-             (setf (symbol-function 'logical-read-octets)
-                   (lambda (cursor count)
-                     (incf reads)
-                     (when (= reads 2)
-                       (setf (aref event (1- (length event))) 65))
-                     (funcall original cursor count)))
-             (rove:ok (handler-case
-                          (progn (logical-spool-append-cursor
-                                  spool (make-logical-cursor :bytes event) crc) nil)
-                        (error () t)))
+             (flet ((destination ()
+                      ;; Acquisition occurs between verification and storage.
+                      (setf (aref event (1- (length event))) 65)
+                      spool))
+               (rove:ok (handler-case
+                            (progn (logical-verify-and-copy-fragment
+                                    (make-logical-cursor :bytes event) crc #'destination) nil)
+                          (error (c) (search "changed during encoding" (princ-to-string c))))))
              (rove:ok (logical-spool-failed-p spool))
-             (rove:ok (zerop (logical-spool-count spool))))
-        (setf (symbol-function 'logical-read-octets) original)
+             (rove:ok (zerop (logical-spool-count spool)))
+             (rove:ok (zerop (logical-spool-bytes spool))))
         (close-logical-spool spool))))
 
 (rove:deftest test-scoped-legacy-reader-retains-validated-raw-events

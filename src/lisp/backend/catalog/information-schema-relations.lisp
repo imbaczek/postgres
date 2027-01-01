@@ -13,8 +13,8 @@ independent and does not by itself grant access to data or definitions."
     (cond (superuser-p :all)
           (user (sql-inherited-role-oids user (sql-role-memberships))))))
 
-(defun information-owner-p (access owner)
-  (or (eq access :all) (find owner access)))
+(defun information-has-role-p (access role-oid)
+  (or (eq access :all) (find role-oid access)))
 
 (defparameter +information-table-rights+ (sql-acl-rights-mask "arwdDxt"))
 (defparameter +information-column-rights+ (sql-acl-rights-mask "arwx"))
@@ -23,13 +23,13 @@ independent and does not by itself grant access to data or definitions."
 (defun information-global-data-access-p (access)
   "Both predefined data roles imply USAGE on all schemas and cover
 sequences. They differ for relations with revoked PUBLIC read access."
-  (or (information-owner-p access +pg-read-all-data-role-oid+)
-      (information-owner-p access +pg-write-all-data-role-oid+)))
+  (or (information-has-role-p access +pg-read-all-data-role-oid+)
+      (information-has-role-p access +pg-write-all-data-role-oid+)))
 
 (defun information-table-access-p (access table rights)
   "Match the ownership or privilege tests in information_schema.sql.
 There are no independent column grants in the native catalog."
-  (or (information-owner-p access (pg-class-owner table))
+  (or (information-has-role-p access (pg-class-owner table))
       (and access (table-privilege-p table access rights))))
 
 (defun information-catalog-rows ()
@@ -42,7 +42,7 @@ There are no independent column grants in the native catalog."
             for name = (svref row 1)
             for owner = (svref row 2)
             ;; The exposed schemas except pg_toast grant USAGE to PUBLIC.
-            when (or (information-owner-p access owner) (not (string= name "pg_toast"))
+            when (or (information-has-role-p access owner) (not (string= name "pg_toast"))
                      (information-global-data-access-p access))
               collect (vector (sql-current-database) name (sql-user-name-by-oid owner)
                               +null+ +null+ +null+ +null+)))))
@@ -51,7 +51,7 @@ There are no independent column grants in the native catalog."
   (with-write-lock
     (let ((access (information-role-access)))
       (loop for role in (sql-visible-roles)
-            when (information-owner-p access (pg-role-oid role))
+            when (information-has-role-p access (pg-role-oid role))
               collect (vector (pg-role-name role))))))
 
 (defun information-collations-rows ()
@@ -68,7 +68,7 @@ Native sequences have the bootstrap owner and no individual ACLs or
 identity dependencies. Both built-in global data roles cover sequences."
   (with-write-lock
     (let ((access (information-role-access)))
-      (when (or (information-owner-p access +bootstrap-role-oid+)
+      (when (or (information-has-role-p access +bootstrap-role-oid+)
                 (information-global-data-access-p access))
         (loop for sequence being the hash-values of (catalog-visible-sequences (current-database))
               collect (vector (sql-current-database) "public" (pg-sequence-name sequence)
@@ -103,7 +103,7 @@ overlay directly. A schema-less probe can match multiple namespaces."
                      ;; Of the installed catalogs, only pg_authid lacks
                      ;; the default PUBLIC grant on the C server.
                      (or (not (equal name "pg_authid"))
-                         (information-owner-p access +bootstrap-role-oid+)
+                         (information-has-role-p access +bootstrap-role-oid+)
                          (find +pg-read-all-data-role-oid+ access)))
             (funcall system entry)))))))
 
@@ -126,7 +126,7 @@ virtual relations. Stored views and system catalogs are read-only here."
        (lambda (name table access)
          (let ((view (pg-class-view-definition table)))
            (add "public" name view (not view)
-                (if (and views-only-p view (information-owner-p access (pg-class-owner table)))
+                (if (and views-only-p view (information-has-role-p access (pg-class-owner table)))
                     (view-definition-display-sql table :ordinary-view)
                     +null+))))
        (lambda (entry)

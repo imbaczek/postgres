@@ -24,8 +24,9 @@
     (or (and primary (logical-identity-index-usable-p primary table) primary)
         (find-if (lambda (candidate) (logical-identity-index-usable-p candidate table)) indexes))))
 
-(defun logical-table-replica-identity (table &optional (indexes (table-indexes table)))
-  "Return a private copy of the key slots needed for logical capture."
+(defun logical-capture-key-attnums (table &optional (indexes (table-indexes table)))
+  "Copy the key slots needed to capture the old row. A private stream can
+use a suitable unique index when the standard stream would have no key."
   (let ((index (logical-identity-index table indexes)))
     (and index (copy-list (pg-index-columns index)))))
 
@@ -87,15 +88,6 @@ An invalid filter takes precedence over an absent identity across publications."
                                      (setf (getf member :filter) (getf entry :filter)))
                                    member))
                  #'string< :key (lambda (entry) (getf entry :name)))))))
-
-(defun logical-capture-encoded-event (backend encoded total)
-  "Own one freshly encoded event through BACKEND's transaction lifetime."
-  (let ((spool (sb-sys:without-interrupts
-                 (or (backend-logical-spool backend)
-                     (setf (backend-logical-spool backend) (make-logical-spool))))))
-    (logical-spool-append spool encoded)
-    (setf (backend-logical-change-bytes backend) total))
-  (values))
 
 (defun logical-capture-change (backend change limit &key after-measure)
   "Encode CHANGE into BACKEND's spool within its per-event budget."

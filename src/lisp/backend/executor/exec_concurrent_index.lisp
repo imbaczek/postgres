@@ -45,8 +45,8 @@
 (defun concurrent-index-identity-changes-p (table old new)
   (with-write-lock
     (let* ((indexes (table-indexes table))
-           (before (logical-table-replica-identity table indexes))
-           (after (logical-table-replica-identity table (substitute new old indexes :test #'eq))))
+           (before (logical-capture-key-attnums table indexes))
+           (after (logical-capture-key-attnums table (substitute new old indexes :test #'eq))))
       (not (equal (sort before #'<) (sort after #'<))))))
 
 (defun publish-concurrent-index-state (database table old new logical-ast &optional routine-bindings)

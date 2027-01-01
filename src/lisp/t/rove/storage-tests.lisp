@@ -4168,7 +4168,7 @@ introduce alignment padding after the two-byte prefix."
            (*catalog* (make-catalog))
            (*backend* (make-backend :database "postgres"))
            (database (make-database :name "postgres" :oid 1))
-           (old-identity (symbol-function 'logical-table-replica-identity)))
+           (old-identity (symbol-function 'logical-capture-key-attnums)))
       (unwind-protect
            (progn
              (setf (gethash 43 *logical-capture-xid-modes*) :skip-written
@@ -4218,15 +4218,15 @@ introduce alignment padding after the two-byte prefix."
              (rove:ok (null (simple-update-toast-demand prepared table 43)))
              (setf (getf prepared :returning) nil
                    (gethash 43 *logical-capture-xid-modes*) :capture-written)
-             (setf (symbol-function 'logical-table-replica-identity)
+             (setf (symbol-function 'logical-capture-key-attnums)
                    (lambda (table) (declare (ignore table)) nil))
              (rove:ok (null (simple-update-toast-demand prepared table 43)))
-             (setf (symbol-function 'logical-table-replica-identity)
+             (setf (symbol-function 'logical-capture-key-attnums)
                    (lambda (table) (declare (ignore table)) '(1)))
              (let ((demand (simple-update-toast-demand prepared table 43)))
                (rove:ok (and demand (member 1 (cdr demand))
                              (not (member 3 (cdr demand)))))))
-        (setf (symbol-function 'logical-table-replica-identity) old-identity))))
+        (setf (symbol-function 'logical-capture-key-attnums) old-identity))))
 
 (rove:deftest test-varlena-array-index-keys
     (flet ((array (type elements dimensions bounds)

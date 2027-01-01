@@ -33,31 +33,17 @@
 
 (defun logical-reader-store-fragment-cursor (state cursor expected-crc)
   "Validate a completed event, then retain its original framed bytes when selected."
-  (let ((size (logical-cursor-limit cursor)))
-    (unless (zerop (logical-cursor-offset cursor))
-      (error "logical fragment reader requires a rewound event"))
-    (let ((*logical-validation-only* t))
-      (multiple-value-bind (change schema-contract-p) (logical-decode-change-from-cursor cursor)
-        (let ((kind (classify-logical-transaction-change change schema-contract-p)))
-          (when (logical-cursor-stream cursor)
-            (unless (file-position (logical-cursor-stream cursor) 0)
-              (error "cannot rewind logical event spool")))
-          (setf (logical-cursor-offset cursor) 0)
-          (multiple-value-bind (sink metrics) (logical-encoding-sink size)
-            (loop while (< (logical-cursor-offset cursor) size)
-                  do (funcall sink (logical-read-octets cursor
-                                                        (min 65536 (- size (logical-cursor-offset cursor))))))
-            (multiple-value-bind (count checksum) (funcall metrics)
-              (unless (and (= count size) (= checksum expected-crc))
-                (error "logical event checksum mismatch"))))
-          (setf (logical-reader-state-row-p state) t)
-          (when (= (logical-change-database-oid change) (logical-reader-state-database-oid state))
-            (when (logical-cursor-stream cursor)
-              (unless (file-position (logical-cursor-stream cursor) 0)
-                (error "cannot rewind logical event spool")))
-            (setf (logical-cursor-offset cursor) 0)
-            (logical-spool-append-cursor (logical-reader-owned-spool state) cursor expected-crc))
-          kind)))))
+  (unless (zerop (logical-cursor-offset cursor))
+    (error "logical fragment reader requires a rewound event"))
+  (let ((*logical-validation-only* t))
+    (multiple-value-bind (change schema-contract-p) (logical-decode-change-from-cursor cursor)
+      (let ((kind (classify-logical-transaction-change change schema-contract-p)))
+        (logical-verify-and-copy-fragment
+         cursor expected-crc
+         (when (= (logical-change-database-oid change) (logical-reader-state-database-oid state))
+           (lambda () (logical-reader-owned-spool state))))
+        (setf (logical-reader-state-row-p state) t)
+        kind))))
 
 (defun logical-reader-store-change (state change)
   (if *logical-reader-spool-scope*

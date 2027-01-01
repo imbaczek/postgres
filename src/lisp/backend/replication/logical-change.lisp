@@ -85,7 +85,7 @@ at most one publication and need no temporary sets."
   selection)
 
 (defun logical-write-publication-selection (buffer selection)
-  (logical-validate-publication-selection selection)
+  "Write the selection already checked before the first byte of this event."
   (logical-write-u16 buffer (length selection))
   (dolist (relation selection)
     (logical-write-u32 buffer (getf relation :relation-oid))
@@ -135,9 +135,27 @@ at most one publication and need no temporary sets."
         (ereport "54000" "logical event array element count exceeds supported maximum"))
       (decf remaining count))))
 
+(defun logical-validate-row-images (change)
+  "Check both sides of the row codec before exposing any bytes or values.
+The column descriptor uses consecutive physical slots, including dropped
+columns, so a key number needs only a range and uniqueness check."
+  (let ((old (logical-change-old-values change))
+        (new (logical-change-new-values change))
+        (width (length (logical-change-columns change))))
+    (unless (case (logical-change-kind change)
+              (:insert (and new (null old)))
+              (:update (and old new))
+              (:delete (and old (null new))))
+      (error "logical row change has inconsistent old/new images"))
+    (unless (loop for (slot . tail) on (logical-change-key-attnums change)
+                  always (and (integerp slot) (<= 1 slot width) (not (member slot tail))))
+      (error "logical row change has invalid replica-identity columns"))))
+
 (defun logical-encode-change (change &optional (buffer (make-array 0 :element-type '(unsigned-byte 8)
                                                                      :adjustable t :fill-pointer 0))
                                        event-payload-writer)
+  (let ((selection (logical-change-publication-selection change)))
+    (unless (eq selection :unknown) (logical-validate-publication-selection selection)))
   (logical-validate-change-publications change)
   (logical-validate-unchanged-toast change)
   (let ((*sql-varlena-array-element-reserver* (logical-array-element-reserver))
@@ -157,6 +175,7 @@ at most one publication and need no temporary sets."
           (funcall event-payload-writer buffer)
           (logical-write-string-u32 buffer (logical-change-event-payload change)))
       (return-from logical-encode-change buffer))
+    (logical-validate-row-images change)
     ;; The selection flag also distinguishes a private fallback identity
     ;; from the primary key that standard pgoutput advertises.
     (logical-write-u8 buffer 0)
@@ -184,14 +203,6 @@ at most one publication and need no temporary sets."
                           (logical-change-new-values change)))
       (logical-write-u8 buffer (if values 1 0))
       (when values (logical-write-row buffer columns values)))
-    (unless (case (logical-change-kind change)
-              (:insert (and (null (logical-change-old-values change))
-                            (logical-change-new-values change)))
-              (:update (and (logical-change-old-values change)
-                            (logical-change-new-values change)))
-              (:delete (and (logical-change-old-values change)
-                            (null (logical-change-new-values change)))))
-      (error "logical row change has inconsistent old/new images"))
     buffer))
 
 (defun logical-read-publication-selection (cursor)
@@ -223,6 +234,7 @@ at most one publication and need no temporary sets."
              (error "publication INSERT requires a complete new row"))))))
 
 (defun logical-validate-change-publications (change)
+  "Cross-check a structurally valid selection with its row or TRUNCATE event."
   (let ((selection (logical-change-publication-selection change)))
     (when (logical-change-private-key-p change)
       (unless (and (logical-change-key-attnums change)
@@ -231,7 +243,6 @@ at most one publication and need no temporary sets."
                        (null (getf (first selection) :publications))))
         (error "invalid private replica identity in publication metadata")))
     (unless (eq selection :unknown)
-      (logical-validate-publication-selection selection)
       (dolist (relation selection)
         (dolist (entry (getf relation :publications))
           (let ((result (getf entry :filter-result)))
@@ -316,22 +327,7 @@ at most one publication and need no temporary sets."
                                         :publication-selection selection)))
       (unless (= (logical-cursor-offset cursor) (logical-cursor-limit cursor))
         (error "logical row-change payload has trailing bytes"))
-      (unless (and (<= (length key-attnums) (length columns))
-                   (= (length key-attnums) (length (remove-duplicates key-attnums)))
-                   (every (lambda (attnum)
-                            (find attnum columns :key (lambda (column)
-                                                        (getf column :attnum))
-                                                 :test #'=))
-                          key-attnums))
-        (error "logical row change has invalid replica-identity columns"))
-      (unless (case kind
-                (:insert (and (null (logical-change-old-values change))
-                              (logical-change-new-values change)))
-                (:update (and (logical-change-old-values change)
-                              (logical-change-new-values change)))
-                (:delete (and (logical-change-old-values change)
-                              (null (logical-change-new-values change)))))
-        (error "logical row change has inconsistent old/new images"))
+      (logical-validate-row-images change)
       (logical-validate-unchanged-toast change)
       (logical-validate-change-publications change))))
 

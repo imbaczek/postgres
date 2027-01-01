@@ -13,7 +13,7 @@
          (sets (getf prepared :sets))
          (slot-limit width)
          (identity (when (logical-capture-xid-needed-p xid)
-                     (with-write-lock (logical-table-replica-identity table)))))
+                     (with-write-lock (logical-capture-key-attnums table)))))
     (when (and (logical-capture-xid-needed-p xid) (null identity))
       (return-from simple-update-toast-demand nil))
     (dolist (slot identity)

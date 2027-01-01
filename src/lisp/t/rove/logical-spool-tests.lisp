@@ -111,6 +111,36 @@
         (rove:ok (null (uiop:directory-files directory)))
         (uiop:delete-directory-tree directory :validate t :if-does-not-exist :ignore))))
 
+(cl-spec:defproperty logical-row-encoder-checks-images-before-output
+    ((kind (range integer 0 2)) (mask (range integer 0 3)) (identity (range integer 0 5)))
+  (:about logical-encode-change)
+  (:trials (:normal 216))
+  (let* ((old (and (logbitp 0 mask) #(7 11 "old")))
+         (new (and (logbitp 1 mask) #(8 12 "new")))
+         (keys (nth identity '(nil (1) (3 1) (0) (4) (2 2))))
+         (change (logical-test-change (nth kind '(:insert :update :delete)) 11 702
+                                      :old-values old :new-values new :key-attnums keys))
+         (images-ok (= mask (aref #(2 3 1) kind)))
+         (valid (and images-ok (< identity 3)))
+         (buffer (make-payload)))
+    (handler-case
+        (progn
+          (logical-encode-change change buffer)
+          (and valid
+               (let ((decoded (logical-decode-change buffer)))
+                 (and (equalp old (logical-change-old-values decoded))
+                      (equalp new (logical-change-new-values decoded))
+                      (equal keys (logical-change-key-attnums decoded))))))
+      (error (c)
+        (and (not valid) (zerop (length buffer))
+             (equal (princ-to-string c)
+                    (if images-ok
+                        "logical row change has invalid replica-identity columns"
+                        "logical row change has inconsistent old/new images")))))))
+
+(rove:deftest test-row-image-and-identity-validation
+    (unit-check-property 'logical-row-encoder-checks-images-before-output :seed 3626))
+
 (rove:deftest test-logical-spool-outlives-query-and-ends-with-transaction
     (let* ((directory (merge-pathnames
                        (format nil "pg-logical-xact-~d-~d/" (sb-posix:getpid) (random 1000000))
@@ -118,17 +148,20 @@
            (*query-temp-directory* directory)
            (*logical-capture-memory-bytes* 0)
            (*backend* (make-backend))
-           (event (make-array 3 :element-type '(unsigned-byte 8) :initial-contents '(1 2 3))))
+           (change (logical-test-change :insert 7 701 :new-values #(1 2 "owned")))
+           (event (logical-encode-change change)))
       (ensure-directories-exist directory)
       (unwind-protect
            (progn
              (with-query-temp-files
-               (logical-capture-encoded-event *backend* event 3))
+               (logical-capture-change *backend* change +max-logical-transaction-bytes+))
              (let ((spool (backend-logical-spool *backend*)))
+               (rove:ok (= (length event) (backend-logical-change-bytes *backend*)))
                (rove:ok (probe-file (logical-spool-path spool)))
                (logical-spool-seal spool)
                (rove:ok (equalp (logical-spool-events-in-order spool) (list event)))
                (reset-backend-transaction *backend*)
+               (rove:ok (zerop (backend-logical-change-bytes *backend*)))
                (rove:ok (null (backend-logical-spool *backend*)))
                (rove:ok (null (probe-file (logical-spool-path spool))))))
         (when (backend-logical-spool *backend*) (reset-backend-transaction *backend*))
@@ -142,12 +175,12 @@
            (*logical-capture-memory-bytes* 0)
            (*query-temp-pending-cleanups* nil)
            (*backend* (make-backend))
-           (event (make-array 3 :element-type '(unsigned-byte 8) :initial-contents '(1 2 3)))
+           (change (logical-test-change :insert 7 701 :new-values #(1 2 "owned")))
            (original (symbol-function 'unlink-query-temp-file)))
       (ensure-directories-exist directory)
       (unwind-protect
            (progn
-             (logical-capture-encoded-event *backend* event 3)
+             (logical-capture-change *backend* change +max-logical-transaction-bytes+)
              (let ((spool (backend-logical-spool *backend*)))
                (logical-spool-seal spool)
                (call-with-logical-spool-owner

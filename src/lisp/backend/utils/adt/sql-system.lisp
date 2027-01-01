@@ -92,7 +92,7 @@
       (format nil "~{~d~^,~}"
               (sort (copy-list (logical-project-identity
                                 (logical-live-column-slots table)
-                                (logical-table-replica-identity table)))
+                                (logical-capture-key-attnums table)))
                     #'<)))))
 
 (defun sql-logical-publication-definition (name)

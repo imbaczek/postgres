@@ -80,7 +80,7 @@ table for a foreign key. Key column usage names the referencing table."
                           ((:constraints :references)
                            (information-table-access-p access table +information-write-rights+))
                           (:keys (information-table-access-p access table +information-column-rights+))
-                          (otherwise (information-owner-p access (pg-class-owner table)))))
+                          (otherwise (information-has-role-p access (pg-class-owner table)))))
                (ecase view
                  (:constraints
                   (push (information-table-constraint db table name kind object) rows))

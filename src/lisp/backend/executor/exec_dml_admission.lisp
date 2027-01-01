@@ -83,7 +83,7 @@ drop may retire a constraint and its referenced table in a single commit."
                         (append outgoing (mapcar #'cdr incoming)))
                 actions)))))
 
-(defun register-dml-subquery-relations (prepared &optional (xid nil bind-p))
+(defun register-dml-subquery-relations (prepared &optional (bind-xid nil bind-p))
   ;; Admit the target write and every source read together. Registering the target
   ;; first can deadlock with an index builder waiting on that writer while blocking
   ;; a source reader. Admission excludes ordinary conflicting DDL. Concurrent
@@ -108,7 +108,7 @@ drop may retire a constraint and its referenced table in a single commit."
                                     (expression-subquery-relations prepared)
                                     (query-cte-relations prepared)
                                     (routine-partition-readers prepared))))
-         (xid (or xid (get-current-xid))))
+         (xid (or bind-xid (get-current-xid))))
     (when bound
       (dolist (spec relations)
         (when (partition-scan-spec-p spec)
