@@ -233,6 +233,54 @@ def run_reset_crash_case(after_install=False):
         print(f'artifacts: {server.root}', flush=True)
 
 
+def run_invalid_reset_case(mismatched):
+    """A failed redo must leave the missing checkpoint statuses detectable."""
+    server = OwnedLisp()
+    try:
+        server.start()
+        connection = Connection(server.port)
+        try:
+            connection.query("CREATE TABLE before_reset (id int)")
+            connection.query("INSERT INTO before_reset VALUES (1)")
+            connection.query("CHECKPOINT")
+            connection.query("INSERT INTO before_reset VALUES (2)")
+        finally:
+            connection.close()
+        # A checksummed reset with inconsistent copies, or a terminal with
+        # matching copies but no opening marker. Both follow a valid commit.
+        marker = '(wal-append-batch-start)' if mismatched else ''
+        boundary = '(1+ *next-xid*)' if mismatched else '*next-xid*'
+        server.control(
+            '(assert (plusp (getf *wal-control-metadata* :checkpoint-clog-bytes))) '
+            '(sb-thread:with-mutex (*wal-lock*) '
+            "(let ((payload (make-array 8 :element-type '(unsigned-byte 8)))) "
+            f'(wal-set-u64 payload 0 {boundary}) {marker} '
+            '(wal-append-record +wal-record-clog-reset+ *next-xid* payload) (wal-flush)))')
+        server.stop(immediate=True)
+        status = server.data / 'pg_xact'
+        assert status.stat().st_size > 0
+        status.write_bytes(b'')
+        expected = 'invalid WAL CLOG reset boundary' if mismatched else 'outside a batch'
+        for attempt in range(2):
+            log = server.root / 'server.log'
+            offset = log.stat().st_size
+            try:
+                server.start()
+            except RuntimeError:
+                tail = log.read_bytes()[offset:].decode(errors='replace')
+                assert expected in tail, tail[-1200:]
+            else:
+                raise AssertionError('short pg_xact admitted with invalid reset WAL')
+            finally:
+                server.stop(immediate=True)
+            assert status.stat().st_size == 0, (mismatched, attempt, status.stat().st_size)
+        print(f'pending-clog: repeated startup refused {expected} without filling pg_xact PASS',
+              flush=True)
+    finally:
+        server.stop(immediate=True)
+        print(f'artifacts: {server.root}', flush=True)
+
+
 def run_ambiguous_feedback_checkpoint_case(reset_before_checkpoint):
     server = OwnedLisp()
     try:
@@ -355,6 +403,8 @@ if __name__ == '__main__':
     run_crash_case()
     for after_install in (False, True):
         run_reset_crash_case(after_install)
+    for mismatched in (False, True):
+        run_invalid_reset_case(mismatched)
     for reset_before_checkpoint in (False, True):
         run_ambiguous_feedback_checkpoint_case(reset_before_checkpoint)
     run_cross_thread_completion_case()

@@ -209,7 +209,7 @@
           decoded))))
 
 (defvar *wal-recovery-required-clog-reset* nil
-  "First proven replacement required when startup found a short CLOG file.")
+  "End of the first replacement required when startup found a short CLOG file.")
 
 (defun wal-replay-transaction-status (record status)
   ;; Leave short CLOG files short until their proven replacement.
@@ -623,18 +623,20 @@ Return the rebound evidence and current token, or the unchanged pair."
       (t (values state incarnation)))))
 
 (defun wal-verify-checkpoint-clog-extent ()
+  "If pg_xact is short, require a reset after the checkpoint and return its end.
+Only ordered redo can validate the whole batch. Until then suppress status
+writes that would hide the short file on another startup after a crash."
   (let ((required (getf *wal-control-metadata* :checkpoint-clog-bytes)))
     (when (and required (< (or (clog-file-extent) 0) required))
-      ;; An already-installed reset legitimately replaces the checkpoint's CLOG.
-      ;; Replay reconstructs all committed statuses in the new epoch.
-      (let ((reset-p nil))
+      (let ((end nil))
         (wal-scan (lambda (record)
                     (when (and (> (wal-record-end record) *wal-checkpoint-lsn*)
                                (= (wal-record-type record) +wal-record-clog-reset+))
-                      (setf reset-p t))))
-        (unless reset-p
-          (error "transaction status file pg_xact is truncated (checkpoint requires ~d bytes)"
-                 required))))))
+                      (wal-clog-reset-boundary record)
+                      (setf end (wal-record-end record))
+                      :stop)))
+        (or end (error "transaction status file pg_xact is truncated (checkpoint requires ~d bytes)"
+                       required))))))
 
 (defun wal-make-anchor-batch-scanner (floor scan)
   "Seek from a proven record boundary before visiting a predecessor batch.
@@ -694,8 +696,8 @@ the full scan and CLOG sync succeed. The caller must exclude storage lifecycle
 changes throughout. Return the greatest CLOG reset boundary replayed after
 the checkpoint and the last applied terminal LSN. Each is NIL if absent.
 A durable but unfinished batch never contributes to either position."
-  (wal-verify-checkpoint-clog-extent)
-  (let* ((incarnation *wal-storage-incarnation*)
+  (let* ((*wal-recovery-required-clog-reset* (wal-verify-checkpoint-clog-extent))
+         (incarnation *wal-storage-incarnation*)
          (fpw-state (wal-fpw-state-from-checkpoint *wal-checkpoint-snapshot* incarnation))
          (logical-status (wal-logical-status-from-checkpoint *wal-checkpoint-snapshot*))
          (*wal-recovery-page-spool-enabled* t)
@@ -749,6 +751,8 @@ A durable but unfinished batch never contributes to either position."
                                 fpw-state record *wal-insert-timeline* incarnation)
                      logical-status next-logical-status
                      last-terminal (wal-record-end record))))))))
+    (when (and *wal-recovery-required-clog-reset* (null reset-boundary))
+      (error "WAL recovery did not reach the required CLOG reset"))
     (when resource-record
       (with-wal-critical (wal-recover-resource-parameters resource-record)))
     (clog-fsync)
