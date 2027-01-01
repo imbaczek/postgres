@@ -297,7 +297,7 @@ and per-shard rows append these fields to different identifying columns."
                                           ("relallvisible" :int4 t 12) ("relpages" :int4 t 10)
                                           ("relfrozenxid" :xid t 30) ("relowner" :oid t 6)
                                           ("relfilenode" :oid t 8) ("reltype" :oid t 4)
-                                          ("relhassubclass" :bool t 23)))
+                                          ("relhassubclass" :bool t 23) ("relacl" :aclitem-array nil 32)))
    (make-sql-system-relation-descriptor 2620 "pg_trigger" #\r 'sql-trigger-rows
                                         '(("oid" :oid t 1) ("tgrelid" :oid t 2) ("tgparentid" :oid t 3)
                                           ("tgname" :name t 4) ("tgfoid" :oid t 5) ("tgtype" :int2 t 6)

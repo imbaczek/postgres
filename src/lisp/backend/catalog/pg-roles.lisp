@@ -12,9 +12,10 @@
 (defun catalog-bootstrap-role ()
   (make-pg-role :oid 10 :name "postgres" :login-p t :superuser-p t :replication-p t))
 
-(defun sql-visible-roles ()
-  (let ((roles (and *catalog* (catalog-roles *catalog*)))
-        (changes (and *backend* (backend-role-changes *backend*))))
+(defun sql-visible-roles (&optional (catalog *catalog*)
+                            (changes (and *backend* (backend-role-changes *backend*))))
+  "Include predefined identities. Pass NIL for CHANGES to see only committed roles."
+  (let ((roles (and catalog (catalog-roles catalog))))
     (append (loop for (oid name) in `((6171 "pg_database_owner")
                                       (6181 "pg_read_all_data")
                                       (6182 "pg_write_all_data")

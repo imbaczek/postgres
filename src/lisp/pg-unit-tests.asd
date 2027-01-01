@@ -80,6 +80,7 @@
                (:file "t/rove/sql-tests")
                (:file "t/rove/plpgsql-tests")
                (:file "t/rove/catalog-tests")
+               (:file "t/rove/table-privilege-tests")
                (:file "t/rove/protocol-tests")
                (:file "t/rove/extended-binary-tests")
                (:file "t/rove/postgres-tests")

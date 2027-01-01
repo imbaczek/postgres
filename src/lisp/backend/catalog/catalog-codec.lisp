@@ -411,6 +411,12 @@ Typed leaves use the same encoding as catalog persistence."
 
 (define-catalog-codec (class copy-pg-class class-matches-sexp-p) make-pg-class
   (:oid pg-class-oid :oid)
+  (:owner pg-class-owner :owner :default +bootstrap-role-oid+ :omit-default t)
+  ;; An explicitly empty ACL grants no rights, even to the relation owner.
+  (:acl pg-class-acl :acl :omit-default t
+                          :encode (lambda (acl) (or (catalog-acl-to-sexp acl) :empty))
+                          :decode (lambda (value)
+                                    (when value (catalog-acl-from-sexp (unless (eq value :empty) value)))))
   (:row-type-oid pg-class-row-type-oid :row-type-oid :omit-default t)
   (:row-array-type-oid pg-class-row-array-type-oid :row-array-type-oid :omit-default t)
   (:row-array-name pg-class-row-array-name :row-array-name :omit-default t)
@@ -542,9 +548,10 @@ Typed leaves use the same encoding as catalog persistence."
   "Restore an explicit ACL, including an empty ACL."
   (make-catalog-array
    :aclitem
-   (loop for (grantee grantor privileges grant-options) in encoded
-         collect (make-sql-aclitem :grantee grantee :grantor grantor
-                                   :privileges privileges :grant-options grant-options))))
+   (loop for entry in encoded
+         collect (destructuring-bind (grantee grantor privileges grant-options) entry
+                   (make-sql-aclitem :grantee grantee :grantor grantor
+                                     :privileges privileges :grant-options grant-options)))))
 
 (defun catalog-hash-values-to-sexp (table encoder)
   (loop for value being the hash-values of table collect (funcall encoder value)))

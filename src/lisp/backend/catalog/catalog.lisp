@@ -95,8 +95,12 @@ so a retained plan never sees part of a change."
          (and (eq kind :fixed)
               (>= amount +partition-automation-min-fixed-stride+))))))
 
+(defconstant +bootstrap-role-oid+ 10)
+
 (defstruct pg-class
   oid
+  (owner +bootstrap-role-oid+)
+  acl               ; immutable explicit ACL, NIL uses the owner's default
   row-type-oid
   row-array-type-oid
   row-array-name
@@ -276,8 +280,6 @@ Older catalog entries may have a row count without a page count."
       (format identity "~36r-" (get-universal-time))
       (dotimes (i 16)
         (format identity "~2,'0X" (read-byte entropy))))))
-
-(defconstant +bootstrap-role-oid+ 10)
 
 (defstruct (pg-role (:print-function print-pg-role))
   oid name login-p superuser-p replication-p verifier function-grants native-rewind-p memberships (inherit-p t))

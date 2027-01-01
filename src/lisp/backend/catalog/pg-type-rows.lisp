@@ -182,12 +182,12 @@
                (array-name (pg-class-row-array-name table)))
            (when oid
              (push (vector oid name 2200 -1 (char-code #\d) (char-code #\x) 0 (pg-class-oid table)
-                           0 (or (pg-class-row-array-type-oid table) 0) +bootstrap-role-oid+ +null+
+                           0 (or (pg-class-row-array-type-oid table) 0) (pg-class-owner table) +null+
                            (char-code #\C) nil (char-code #\c))
                    rows))
            (when (and oid array-oid array-name)
              (push (vector array-oid array-name 2200 -1 (char-code #\d) (char-code #\x) 0 0
-                           oid 0 +bootstrap-role-oid+ +null+ (char-code #\A) nil (char-code #\b))
+                           oid 0 (pg-class-owner table) +null+ (char-code #\A) nil (char-code #\b))
                    rows))))
        (current-database) :table)
       (sort rows #'< :key (lambda (row) (aref row 0))))))
