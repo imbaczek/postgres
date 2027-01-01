@@ -15,7 +15,7 @@
 (defstruct logical-subscription-runtime
   options target (relations (make-hash-table :test #'eql))
   (validated-relations (make-hash-table :test #'equal))
-  source-client publication-monitor current-lsn transaction-open-p source-xid final-lsn transactional-ddl-p)
+  source-client publication-monitor publication-check-time current-lsn transaction-open-p source-xid final-lsn transactional-ddl-p)
 
 (defun logical-simple-identifier-p (value)
   (and (stringp value) (plusp (length value))

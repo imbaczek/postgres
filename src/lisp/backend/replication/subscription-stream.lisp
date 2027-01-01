@@ -14,9 +14,28 @@
       (#\k
        (let ((wal-end (logical-wire-uint cursor 8)))
          (logical-wire-uint cursor 8)
-         (logical-wire-byte cursor)
-         (list #\k wal-end)))
+         (list #\k wal-end (not (zerop (logical-wire-byte cursor))))))
       (otherwise (error "unexpected replication CopyData message ~s" kind)))))
+
+(defun logical-apply-stream-operation (runtime operation &optional now)
+  "Recheck the standard publication before every commit and requested reply.
+As in worker.c send_feedback, throttle unsolicited keepalives. Replying to
+each one with an unchanged durable LSN can prompt another immediately when
+WalSndWaitForWal has skipped unpublished rows. Never confirm the skipped LSN."
+  (let ((kind (first operation)))
+    (when (and (member kind '(#\C #\k))
+               (logical-subscription-runtime-publication-monitor runtime))
+      (let ((time (or now (get-internal-real-time)))
+            (last (logical-subscription-runtime-publication-check-time runtime)))
+        (when (and (char= kind #\k) (not (third operation)) last
+                   (< (- time last) internal-time-units-per-second))
+          (return-from logical-apply-stream-operation nil))
+        ;; A stalled publisher must not leave the target transaction open.
+        (sb-ext:with-timeout 10 (logical-standard-check-live-publication runtime))
+        (setf (logical-subscription-runtime-publication-check-time runtime) time)))
+    (if (char= kind #\k)
+        (logical-progress-keepalive runtime (second operation))
+        (logical-pgoutput-apply-operation runtime operation))))
 
 (defun logical-read-stream-operation (runtime source)
   "Apply only a complete frame. Keep the field owner live through apply."
@@ -29,12 +48,7 @@
                                   (logical-wire-octets cursor (logical-wire-cursor-remaining cursor)))))
                      (#\d (logical-read-copy-data runtime cursor))
                      (otherwise (error "unexpected CopyBoth frontend response ~s" type))))))
-           (when (and (logical-subscription-runtime-publication-monitor runtime)
-                      (member (first operation) '(#\C #\k)))
-             (logical-standard-check-live-publication runtime))
-           (if (char= (first operation) #\k)
-               (logical-progress-keepalive runtime (second operation))
-               (logical-pgoutput-apply-operation runtime operation)))
+           (logical-apply-stream-operation runtime operation))
       (close-logical-wire-field-owner *logical-wire-field-owner*))))
 
 (defun logical-read-native-slot-plugin (options)

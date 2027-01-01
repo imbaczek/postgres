@@ -103,6 +103,9 @@ each key and literal, and refuse unsupported nodes before target reset."
                                           (member b '(:int2 :int4 :int8 :bool :text :varchar :uuid)))
                                      (and (eq (first a) :column) (member b '(:text :varchar)))))
                       (unsupported))
+                    ;; C stores integer casts without necessarily folding them.
+                    (when (and (eq (first a) :const) (integerp (second a)) (member b '(:int2 :int4 :int8)))
+                      (sql-cast-value (second a) :int8 b -1))
                     (format nil "~a::~a" (render a) (catalog-expression-type-sql b c)))
                    (:binop
                     (unless (and (equal a "%") (eq (first c) :const)
@@ -152,10 +155,14 @@ from the projection in pgoutput Relation messages."
            (format nil "SELECT attnum FROM pg_catalog.pg_attribute ~
                         WHERE attrelid=~d AND attnum>0 AND (attisdropped OR attgenerated!='')" oid))
       (error "standard source table ~a has unsupported dropped/generated columns" table))
-    (format nil "SELECT * FROM ONLY public.~a~@[ WHERE ~a~]"
-            (catalog-sql-quote-ident table)
-            (when filter
-              (logical-standard-copy-filter filter (nth-value 1 (logical-standard-key-signature source table oid)))))))
+    (let ((sql (format nil "SELECT * FROM ONLY public.~a~@[ WHERE ~a~]"
+                       (catalog-sql-quote-ident table)
+                       (when filter
+                         (logical-standard-copy-filter filter (nth-value 1 (logical-standard-key-signature source table oid)))))))
+      ;; Plan the actual predicate before reset, including publisher type
+      ;; resolution and constant folding. LIMIT 0 never scans the source.
+      (when filter (pg-client-query source (concatenate 'string sql " LIMIT 0")))
+      sql)))
 
 (defun logical-standard-bind-filters (options queries)
   "Pin the same filter set at startup, inside the copy snapshot and on resume.

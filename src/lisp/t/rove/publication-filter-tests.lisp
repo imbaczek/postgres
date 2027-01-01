@@ -110,11 +110,17 @@
   (rove:ok (equal "(\"id\" = 'a''b'::text)"
                   (logical-standard-copy-filter "(id = 'a''b'::text)" '("id"))))
   (rove:ok (equal "NULL::boolean" (logical-standard-copy-filter "NULL::boolean" '("id"))))
+  (rove:ok (equal "(\"id\" > 32767::smallint)"
+                  (logical-standard-copy-filter "(id > (32767)::smallint)" '("id"))))
+  (dolist (sql '("id > (32768)::smallint" "id > (2147483648)::integer"))
+    (rove:ok (handler-case (progn (logical-standard-copy-filter sql '("id")) nil)
+               (pg-error (e) (equal (pg-error-sqlstate e) "22003")))))
   (dolist (sql '("id > 0; SELECT 1" "id > 0 FOR UPDATE" "id IN (SELECT 1)"
                  "nonkey > 0" "other.id = 1" "length(id) > 3" "id = $1"
-                 "id::smallint > 0" "id::integer > 1" "id::other = 1" "id > 0 UNION SELECT 1" ""))
+                 "id::smallint > 0" "id::integer > 1" "id::other = 1"
+                 "id > 0 UNION SELECT 1" ""))
     (rove:ok (handler-case (progn (logical-standard-copy-filter sql '("id")) nil)
-               (error () t)))))
+               (simple-error (e) (search "unsupported standard publication filter" (princ-to-string e)))))))
 
 (cl-spec:defproperty changed-publication-members-get-fresh-oids
     ((threshold (range integer -500 500)) (delta (range integer -1 1)))
@@ -167,3 +173,31 @@
         (rove:ok (handler-case (progn (logical-standard-check-members options changed) nil)
                    (error (condition) (search "membership changed" (princ-to-string condition))))))
       (rove:ok (equal members (logical-subscription-options-publication-members options)))))
+
+(rove:deftest standard-stream-rechecks-commit-after-a-recent-probe
+    ;; Model a publisher returning zero memberships. Only an explicit probe
+    ;; can report this error because there is no usable target connection.
+    (let* ((options (make-logical-subscription-options :mode :standard :publication "pub"
+                                                       :publication-members '(("11" "12" "13" "rows"))))
+           (runtime (make-logical-subscription-runtime
+                     :options options :current-lsn 23 :transaction-open-p t :final-lsn 41
+                     :publication-check-time 100)))
+      (uiop:with-temporary-file (:stream out :pathname path :element-type '(unsigned-byte 8))
+        (dotimes (i 3)
+          (send-command-complete out "SELECT 0")
+          (send-ready-for-query out #\I))
+        (finish-output out)
+        (with-open-file (in path :element-type '(unsigned-byte 8))
+          (setf (logical-subscription-runtime-publication-monitor runtime)
+                (make-pg-client :stream (make-two-way-stream in out)))
+          (dotimes (i 50)
+            (logical-apply-stream-operation runtime (list #\k (+ i 25) nil) 101))
+          (rove:ok (zerop (file-position in)))
+          (flet ((rejected (frame now)
+                   (handler-case (progn (logical-apply-stream-operation runtime frame now) nil)
+                     (error (c) (search "membership changed" (princ-to-string c))))))
+            (rove:ok (rejected '(#\C 42 41) 102))
+            (rove:ok (rejected '(#\k 45 t) 103))
+            (rove:ok (rejected '(#\k 55 nil) (+ 100 internal-time-units-per-second))))
+          (rove:ok (= 23 (logical-subscription-runtime-current-lsn runtime)))
+          (rove:ok (logical-subscription-runtime-transaction-open-p runtime))))))

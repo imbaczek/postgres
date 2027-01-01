@@ -232,9 +232,10 @@ setup_tables() {
         if [ "$DIRECTION" = c-to-lisp ] && [ "$port" = "$C_PORT" ]; then
             # INCLUDE attributes must not become replica-identity key columns.
             sql "$port" 'CREATE TABLE interop_rows (id integer NOT NULL, amount bigint, label varchar(100), price numeric, rate double precision, units smallint, workday date, at_time time, stamp timestamp, span interval day to second(2), zoned_time timetz, payload bytea, PRIMARY KEY(id) INCLUDE(label)); CREATE TABLE interop_other (id integer NOT NULL, amount bigint, label varchar(20000), PRIMARY KEY(id) INCLUDE(label)); CREATE TABLE interop_unpublished (id integer PRIMARY KEY, amount bigint, label varchar(100))' >/dev/null
-            # Worker connections inherit a path that shadows public tables.
+            # Source defaults shadow both a public table and an integer
+            # operator used in the filter. Snapshot and pgoutput must agree.
             # Harness SQL explicitly selects public through PGOPTIONS above.
-            sql "$port" "CREATE SCHEMA shadow; CREATE TABLE shadow.interop_rows (id integer PRIMARY KEY, amount bigint, label varchar(100)); INSERT INTO shadow.interop_rows VALUES (404,404,'wrong namespace'); ALTER ROLE postgres SET search_path=shadow,public" >/dev/null
+            sql "$port" "CREATE SCHEMA shadow; CREATE TABLE shadow.interop_rows (id integer PRIMARY KEY, amount bigint, label varchar(100)); INSERT INTO shadow.interop_rows VALUES (404,404,'wrong namespace'); CREATE OPERATOR shadow.> (LEFTARG=integer, RIGHTARG=integer, FUNCTION=pg_catalog.int4lt); ALTER ROLE postgres SET search_path=shadow,public,pg_catalog" >/dev/null
         else
             sql "$port" 'CREATE TABLE interop_rows (id integer PRIMARY KEY, amount bigint, label varchar(100), price numeric, rate double precision, units smallint, workday date, at_time time, stamp timestamp, span interval day to second(2), zoned_time timetz, payload bytea); CREATE TABLE interop_other (id integer PRIMARY KEY, amount bigint, label varchar(20000)); CREATE TABLE interop_unpublished (id integer PRIMARY KEY, amount bigint, label varchar(100))' >/dev/null
         fi
@@ -306,7 +307,9 @@ standard_copy_recovery() {
     sql "$C_PORT" "INSERT INTO interop_other VALUES (40000,42,'wide key'); ALTER PUBLICATION interop_pub SET TABLE interop_rows, interop_other WHERE (id::smallint>0)" >/dev/null
     reject_standard_publication 'unsupported standard publication filter expression'
     test "$(sql "$LISP_PORT" 'SELECT label FROM interop_other')" = sentinel
-    sql "$C_PORT" 'DELETE FROM interop_other WHERE id=40000' >/dev/null
+    sql "$C_PORT" 'DELETE FROM interop_other WHERE id=40000; ALTER PUBLICATION interop_pub SET TABLE interop_rows, interop_other WHERE (id>32768::smallint)' >/dev/null
+    reject_standard_publication 'smallint out of range'
+    test "$(sql "$LISP_PORT" 'SELECT label FROM interop_other')" = sentinel
     sql "$C_PORT" 'ALTER PUBLICATION interop_pub SET TABLE interop_rows, interop_other WHERE (id>0)' >/dev/null
     # The stable subscription key is not a license to drop a same-named slot.
     sql "$C_PORT" "SELECT slot_name FROM pg_create_logical_replication_slot('interop_sub','pgoutput')" >/dev/null

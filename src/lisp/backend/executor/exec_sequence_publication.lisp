@@ -234,7 +234,9 @@ must still leave evidence of an intervening change for a stopped subscriber."
           (loop for entry in (pg-publication-tables publication)
                 for old = (gethash (getf entry :table-oid) prior)
                 collect (cond ((getf entry :member-oid) entry)
-                              ((and old (equal (getf entry :filter) (getf old :filter))) old)
+                              ((and old (catalog-expression-matches-sexp-p
+                                         (getf entry :filter) (catalog-expression-to-sexp (getf old :filter))))
+                               old)
                               (t (list* :member-oid (allocate-oid) entry)))))))
 
 (defun exec-create-publication (stream ast)

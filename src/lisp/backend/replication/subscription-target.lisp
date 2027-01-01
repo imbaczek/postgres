@@ -28,13 +28,21 @@
 (defparameter +logical-replication-format-options+
   "-c DateStyle=ISO,MDY -c IntervalStyle=postgres -c extra_float_digits=3 -c TimeZone=UTC -c bytea_output=hex")
 
+(defun logical-source-format-options (options)
+  "Keep standard copy expressions on the built-in operators used by pgoutput.
+The standard queries qualify public tables explicitly. Native catalog replay
+also issues unqualified queries, so it retains the normal source path."
+  (if (eq (logical-subscription-options-mode options) :standard)
+      (concatenate 'string +logical-replication-format-options+ " -c search_path=pg_catalog")
+      +logical-replication-format-options+))
+
 (defun logical-startup-replication-client (options)
   (pg-client-connect
    (logical-subscription-options-source-host options)
    (logical-subscription-options-source-port options)
    (logical-subscription-options-source-database options)
    :replication-p t :application-name "pg-lisp-subscribe"
-   :options +logical-replication-format-options+))
+   :options (logical-source-format-options options)))
 
 (defun logical-startup-source-client (options)
   (pg-client-connect
@@ -42,7 +50,7 @@
    (logical-subscription-options-source-port options)
    (logical-subscription-options-source-database options)
    :application-name "pg-lisp-subscribe-copy"
-   :options +logical-replication-format-options+))
+   :options (logical-source-format-options options)))
 
 (defun logical-read-source-identity (options)
   "Preflight publisher identity and slot eligibility before reseed can change either side."
