@@ -212,7 +212,7 @@
            (column (find-column table name))
            (requested (getf ast :storage)))
       (unless column
-        (if (member name '("ctid" "xmin" "xmax" "cmin" "cmax" "tableoid") :test #'string=)
+        (if (system-column-name-p name)
             (ereport "0A000" "cannot alter system column ~s" name)
             (ereport "42703" "column ~s does not exist" name)))
       (let* ((default (sql-type-storage-code (pg-column-type column)))

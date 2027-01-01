@@ -175,12 +175,8 @@ A stored view can retain an earlier spelling after a table rename."
   "Keep the logical table OID for RowDescription. A partition scan also
 supplies the physical OID at execution, as in TupleTableSlot.tts_tableOid."
   (let* ((table (select-relation-table relation))
-         (oid (pg-class-oid table))
-         (descriptor (sql-system-relation-definition oid)))
-    (when (if descriptor
-              (char= (sql-system-relation-descriptor-kind descriptor) #\r)
-              (or (pg-class-partitioning table)
-                  (plusp (or (pg-class-relfilenode table) 0))))
+         (oid (pg-class-oid table)))
+    (when (table-has-system-columns-p table)
       (list :tableoid (select-relation-identity relation)
             :type :oid :typmod -1 :table-oid oid :attnum -6
             :source-index (+ (select-scope-source-index-base scope)

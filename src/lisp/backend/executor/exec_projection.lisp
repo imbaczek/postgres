@@ -133,6 +133,16 @@ with a second argument of T. Only in-memory retention requires copying it."
             (values value t))
           (values nil nil)))))
 
+(defun make-array-subscripts-iterator (array dimension &optional reverse-p)
+  "Enumerate one dimension by its SQL bounds, including zero-based catalog vectors."
+  (if (or (eq array +null+) (eq dimension +null+) (eq reverse-p +null+))
+      (make-integer-series-iterator +null+ +null+)
+      (let ((lower (sql-array-lower array dimension))
+            (upper (sql-array-upper array dimension)))
+        (if reverse-p
+            (make-integer-series-iterator upper lower -1)
+            (make-integer-series-iterator lower upper)))))
+
 (defun make-array-unnest-iterator (array)
   "Yield array elements in storage order, including SQL NULL elements."
   (let* ((elements (if (eq array +null+) #() (sql-array-elements array)))

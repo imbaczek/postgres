@@ -63,6 +63,11 @@
         (incf position)
         (skip-space)))))
 
+(defun sql-qualified-name-parts (text)
+  "Read a name passed as text, preserving quoted dots and case like textToQualifiedNameList."
+  (flet ((invalid () (ereport "42602" "invalid name syntax")))
+    (mapcar #'sql-name-input (or (split-sql-identifier-list text #\. #'invalid) (invalid)))))
+
 (defun search-path-identifiers (text &optional (parameter "search_path"))
   (split-sql-identifier-list text #\,
                              (lambda () (ereport "22023" "invalid value for parameter ~s: ~s" parameter text))))

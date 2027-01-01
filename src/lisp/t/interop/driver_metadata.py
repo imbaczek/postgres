@@ -46,8 +46,51 @@ def check_qualification(peers):
     paired(peers, "INSERT INTO binding VALUES (3,'other')")
 
 
+def check_subscripts(peers):
+    for sql in (
+        "SELECT generate_subscripts('[-2:1]={1,2,3,4}'::int[],1,true)",
+        "SELECT * FROM pg_catalog.generate_subscripts('{{1,2},{3,NULL}}'::int[],2) WITH ORDINALITY",
+        "SELECT generate_subscripts('{}'::int[],1)",
+        "SELECT generate_subscripts(''::int2vector,1,true)",
+        "SELECT generate_subscripts(ARRAY[1],1,NULL)",
+        "SELECT generate_subscripts(ARRAY[1],2)",
+        "SELECT i.indkey[n], n FROM pg_index i, generate_subscripts(i.indkey,1) g(n) "
+        "WHERE i.indexrelid='arb_c'::regclass ORDER BY n",
+        "SELECT n, p.proargtypes[n] FROM pg_proc p, generate_subscripts(p.proargtypes,1,true) g(n) "
+        "WHERE p.oid=1191 ORDER BY n DESC",
+        "SELECT oid, proname, prosrc, proargtypes, prorettype, proretset, proisstrict, "
+        "provolatile, proparallel, prorows FROM pg_proc WHERE oid IN (1191,1192,1665) ORDER BY oid",
+    ):
+        paired(peers, sql)
+    paired(peers, "SELECT generate_subscripts(NULL,1)", "42804")
+    paired(peers, "SELECT generate_subscripts(1,1)", "42883")
+
+
+def check_sequence_lookup(peers):
+    paired(peers, "CREATE SEQUENCE free_sequence")
+    paired(peers, """CREATE TABLE "Case Key" ("Id" int DEFAULT nextval('free_sequence'))""")
+    for relation, column in (
+        ('public."Case Key"', 'Id'), ('"Case Key"', 'Id'), ('free_sequence', 'last_value'),
+        ('postgres.public.ARB_KEYS', 'id'), ('arb_c', 'amount'), ('pg_class', 'oid'),
+        ('pg_catalog.pg_class', 'ctid'), ('visible_binding', 'tag'),
+    ):
+        assert paired(peers, f"SELECT pg_get_serial_sequence('{relation}','{column}')") == [[None]]
+    for relation, column, state in (
+        ('"Case Key"', 'id', '42703'), ('1259', 'oid', '42P01'), ('"pg_catalog.pg_class"', 'oid', '42P01'), ('absent', 'id', '42P01'),
+        ('public..arb_keys', 'id', '42602'), ('other.public.arb_keys', 'id', '0A000'),
+        ('missing.arb_keys', 'id', '3F000'), ('visible_binding', 'ctid', '42703'),
+        ('arb_c', 'ctid', '42703'), ('free_sequence', 'id', '42703'),
+    ):
+        paired(peers, f"SELECT pg_get_serial_sequence('{relation}','{column}')", state)
+    paired(peers, "SELECT pg_get_serial_sequence('absent',NULL)")
+    paired(peers, 'DROP TABLE "Case Key"')
+    paired(peers, "DROP SEQUENCE free_sequence")
+
+
 def check(peers):
     check_qualification(peers)
+    check_subscripts(peers)
+    check_sequence_lookup(peers)
     for sql in (
         "SELECT * FROM unnest(ARRAY[1,2],ARRAY['a']) AS t",
         "SELECT * FROM unnest('{}'::int[],'{}'::text[])",

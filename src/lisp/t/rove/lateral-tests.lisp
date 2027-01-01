@@ -37,6 +37,25 @@
               WHERE r.ordinality > 1
             ) SELECT * FROM q ORDER BY factor, ordinality"))))
 
+(cl-spec:defproperty subscripts-use-the-arrays-actual-bounds
+    ((start (range integer -8 8)) (count (range integer 1 11)) (direction (range integer 0 1)))
+  (:about make-array-subscripts-iterator)
+  (:trials (:normal 64))
+  (let* ((indices (loop for i from start repeat count collect i))
+         (sql (format nil "SELECT generate_subscripts('[~d:~d]={~{~d~^,~}}'::int[],1,~a)"
+                      start (+ start count -1) indices (if (zerop direction) "false" "true"))))
+    (equal (mapcar #'list (if (zerop direction) indices (reverse indices)))
+           (subquery-test-rows sql))))
+
+(rove:deftest subscripts-select-one-dimension-and-honor-strictness
+    (unit-check-property 'subscripts-use-the-arrays-actual-bounds :seed 3632)
+  (rove:ok (equal '((1 1) (2 2) (3 3))
+                  (subquery-test-rows
+                   "SELECT * FROM generate_subscripts('{{4,5,6},{7,8,9}}'::int[], 2) WITH ORDINALITY")))
+  (dolist (args '("NULL::int[],1" "ARRAY[1],NULL" "ARRAY[1],1,NULL" "'{}'::int[],1"
+                  "ARRAY[1,2],0" "ARRAY[1,2],2"))
+    (rove:ok (null (subquery-test-rows (format nil "SELECT generate_subscripts(~a)" args))) args)))
+
 (cl-spec:defproperty from-unnest-zips-to-the-longest-input
     ((left (range integer 0 12)) (right (range integer 0 12)))
   (:about analyze-from-function-target)

@@ -43,6 +43,44 @@ pg_get_expr renders the matched trees with the requested display options."
                               (catalog-canonical-expression-sql key table)))))
     (if expressions (format nil "~{~a~^, ~}" expressions) +null+)))
 
+(defun system-column-name-p (name)
+  (member name '("ctid" "xmin" "xmax" "cmin" "cmax" "tableoid") :test #'string=))
+
+(defun table-has-system-columns-p (table)
+  "Catalog and user views lack system columns. Partitioned tables expose them through leaves."
+  (let ((descriptor (sql-system-relation-definition (pg-class-oid table))))
+    (if descriptor
+        (char= (sql-system-relation-descriptor-kind descriptor) #\r)
+        (or (pg-class-partitioning table)
+            (plusp (or (pg-class-relfilenode table) 0))))))
+
+(defun sql-get-serial-sequence (relation-name column-name)
+  "Validate a named column for pg_get_serial_sequence.
+The relation is parsed as identifiers even when it looks like an OID.
+The column is literal. All currently admitted sequences are unowned:
+a nextval default does not establish an AUTO or INTERNAL dependency."
+  (let* ((parts (sql-qualified-name-parts relation-name))
+         (reference
+           (if (rest parts)
+               (multiple-value-bind (name schemas) (sql-reg-routine-name parts)
+                 (unless (sql-namespace-oid (first schemas))
+                   (ereport "3F000" "schema ~s does not exist" (first schemas)))
+                 (make-sql-relation-name :schema (first schemas) :name name))
+               (first parts))))
+    (with-write-lock-if-needed
+      (multiple-value-bind (table other) (lookup-sql-relation reference)
+        (unless (cond (table
+                       (or (find-column table column-name)
+                           (and (system-column-name-p column-name) (table-has-system-columns-p table))))
+                      ((pg-sequence-p other)
+                       (or (system-column-name-p column-name)
+                           (find column-name +sequence-relation-columns+ :key #'pg-column-name :test #'string=)))
+                      ((pg-index-p other) (member column-name (pg-index-key-names other) :test #'string=))
+                      (t (missing-sql-relation reference)))
+          (ereport "42703" "column ~s of relation ~s does not exist"
+                   column-name (sql-relation-base-name reference)))
+        +null+))))
+
 (defun sql-get-catalog-expression (expression relation-oid &optional pretty)
   "Deparse captured RANGE bounds and supported stored catalog expressions."
   (with-write-lock

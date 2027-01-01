@@ -35,13 +35,11 @@
         ((and (plusp (length text)) (every (lambda (c) (find c "0123456789")) text))
          (sql-oid-input text))
         (t
-         (flet ((invalid () (ereport "42602" "invalid name syntax")))
-           (let ((parts (mapcar #'sql-name-input
-                                (or (split-sql-identifier-list text #\. #'invalid) (invalid)))))
-             (multiple-value-bind (name schemas) (sql-reg-routine-name parts)
-               (or (some (lambda (schema) (resolve-sql-collation name schema t)) schemas)
-                   (ereport "42704" "collation \"~{~a~^.~}\" for encoding \"UTF8\" does not exist"
-                            parts))))))))
+         (let ((parts (sql-qualified-name-parts text)))
+           (multiple-value-bind (name schemas) (sql-reg-routine-name parts)
+             (or (some (lambda (schema) (resolve-sql-collation name schema t)) schemas)
+                 (ereport "42704" "collation \"~{~a~^.~}\" for encoding \"UTF8\" does not exist"
+                          parts)))))))
 
 (defun sql-collation-display-name (oid)
   "Return the SQL identifier for a supported input collation."
