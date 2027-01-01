@@ -428,3 +428,26 @@
        (lambda (out)
          (if switch (pg::physical-stream-switch-result out 2 96)
              (pg::write-message out #\W #(0 0 0)))))))
+
+(cl-spec:defproperty historic-start-at-segment-end-does-not-enter-copy
+    ((child (range integer 2 4294967295))
+     (segment (range integer 1 4294967295)))
+  (:about pg::physical-client-start)
+  (:trials (:normal 24))
+  (let ((fork (* segment pg::+wal-segment-size+)))
+    (call-with-physical-client-wire
+     (lambda (client request)
+       (declare (ignore request))
+       (let ((switch (pg::physical-client-start client "START_REPLICATION parent")))
+         ;; The server replies immediately at the fork. The next command
+         ;; must see its own CopyBoth response, with no pending ReadyForQuery.
+         (and (equal switch (list :switch child fork))
+              (eq :copy-both (pg::physical-client-start client "START_REPLICATION child")))))
+     (lambda (out)
+       (pg::physical-stream-switch-result out child fork)
+       (pg::write-message out #\W #(0 0 0))))))
+
+(deftest physical-client-resumes-at-a-historic-segment-end
+    (let ((result (cl-spec:run-property 'historic-start-at-segment-end-does-not-enter-copy :seed 244)))
+      (ok (eq :passed (getf (cl-spec:result-data result) :status))
+          (format nil "~s" (cl-spec:result-data result)))))

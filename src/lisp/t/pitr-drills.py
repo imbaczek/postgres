@@ -1,4 +1,4 @@
-"""Independent PITR drill through a fork, two backups and archive gaps."""
+"""Independent PITR drill through a fork, truncation and archive gaps."""
 from contextlib import closing
 import json
 from pathlib import Path
@@ -8,6 +8,7 @@ import tempfile
 
 from pitr import (Connection, backup_from, bookmark, close_segment, flush, history, lsn,
                   native, options, position, rejection, stopped, verify_result)
+from pitr_branch import check_branch, populate_branch
 
 
 def fork_history(root):
@@ -23,11 +24,11 @@ def fork_history(root):
         server.start()
         with closing(Connection(server.port)) as db:
             verify_result(db, 1)
-            db.query("CREATE TABLE branch (id integer PRIMARY KEY)")
-            db.query("INSERT INTO branch VALUES(1)")
+            populate_branch(db, 1)
             child = bookmark(db, "branch-tip")
             backup_from(server, root / "branch-base")
-            db.query("INSERT INTO branch VALUES(2)")
+            populate_branch(db, 2)
+            backup_from(server, root / "fresh")
             next_child = bookmark(db, "branch-next")
             close_segment(db, archive, flush(db), 2)
     assert (archive / "00000002.history").is_file()
@@ -40,7 +41,7 @@ def inspect_branch(root, backup, name, timeline, row_count, bookmark_end):
             server.start()
             with closing(Connection(server.port)) as db:
                 verify_result(db, 1)
-                assert db.query("SELECT count(*) FROM branch") == [[str(row_count)]]
+                check_branch(db, row_count, server)
                 assert lsn(db.query("SELECT pg_last_wal_replay_lsn()")[0][0]) == bookmark_end
                 tip, start, end, receipt, applied = stopped(server.data)
                 assert tip == 2 and end == receipt == applied == bookmark_end
@@ -54,6 +55,7 @@ def drill(root):
     inspect_branch(root, root / "base", "branch-tip", "2", 1, first)
     inspect_branch(root, root / "base", "branch-next", "latest", 2, second)
     inspect_branch(root, root / "branch-base", "branch-next", "latest", 2, second)
+    inspect_branch(root, root / "fresh", "branch-next", "latest", 2, second)
     with native(options(root, ("recovery_target_name", "branch-tip"), timeline="current"),
                 root / "base") as server:
         rejection(server, "ended before configured recovery target")

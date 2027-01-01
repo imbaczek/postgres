@@ -1,4 +1,4 @@
-"""Pair the two-backup fork drill with pinned C PostgreSQL."""
+"""Pair the truncation and timeline fork drill with pinned C PostgreSQL."""
 from contextlib import closing
 from pathlib import Path
 import shutil
@@ -6,6 +6,7 @@ import subprocess
 import tempfile
 
 from pitr import Connection, lsn, verify_result, wait_for
+from pitr_branch import check_branch, populate_branch
 from runpy import run_path
 pitr_c = run_path(str(Path(__file__).with_name("pitr-c.py")))
 c_history, c_node, config = (pitr_c[name] for name in ("c_history", "c_node", "config"))
@@ -27,13 +28,16 @@ def branch(binary, root):
             subprocess.run([binary / "pg_ctl","-D",data,"-w","-t","60","promote"],
                            check=True,stdout=subprocess.DEVNULL,timeout=70)
             wait_for("C child primary",lambda: db.query("SELECT pg_is_in_recovery()") == [["f"]],timeout=30)
-            db.query("CREATE TABLE branch (id integer PRIMARY KEY)")
-            db.query("INSERT INTO branch VALUES(1)")
+            def backup(name):
+                subprocess.run([binary / "pg_basebackup", "-D", root / name, "-X", "stream",
+                                "-c", "fast", "-h", "127.0.0.1", "-U", "postgres", "-p", str(port)],
+                               check=True, timeout=120)
+
+            populate_branch(db, 1)
             child = lsn(db.query("SELECT pg_create_restore_point('branch-tip')")[0][0])
-            subprocess.run([binary / "pg_basebackup","-D",root / "branch-base","-X","stream",
-                            "-c","fast","-h","127.0.0.1","-U","postgres","-p",str(port)],
-                           check=True,timeout=120)
-            db.query("INSERT INTO branch VALUES(2)")
+            backup("branch-base")
+            populate_branch(db, 2)
+            backup("fresh")
             next_child = lsn(db.query("SELECT pg_create_restore_point('branch-next')")[0][0])
             segment = db.query("SELECT pg_walfile_name(pg_current_wal_insert_lsn())")[0][0]
             db.query("SELECT pg_switch_wal()")
@@ -51,7 +55,8 @@ def restore(binary,root,index,backup,name,timeline,count,expected):
         with closing(Connection(port)) as db:
             wait_for("C branch target",lambda:db.query("SELECT pg_is_wal_replay_paused()") == [["t"]],timeout=30)
             verify_result(db,1)
-            assert db.query("SELECT count(*) FROM branch") == [[str(count)]]
+            db.query("SET enable_seqscan=off")
+            check_branch(db, count)
             assert lsn(db.query("SELECT pg_last_wal_replay_lsn()")[0][0]) == expected
             print(f"C backup={backup.name} timeline={timeline} target={name} rows={count} PASS",flush=True)
     shutil.rmtree(data)
@@ -71,7 +76,8 @@ def main():
             (root/"base","branch-tip","latest",1,first),
             (root/"base","branch-tip","2",1,first),
             (root/"base","branch-next","latest",2,second),
-            (root/"branch-base","branch-next","latest",2,second))):
+            (root/"branch-base","branch-next","latest",2,second),
+            (root/"fresh","branch-next","latest",2,second))):
             restore(args.bin,root,i,backup,name,timeline,count,expected)
         sibling = root / "sibling"
         sibling.mkdir(mode=0o700)

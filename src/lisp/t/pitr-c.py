@@ -10,7 +10,7 @@ import struct
 import subprocess
 import tempfile
 
-from pitr import (CLOCKS, SEGMENT, Connection, clock_cases, crc32c, lsn, position, selection_cases,
+from pitr import (CLOCKS, SEGMENT, Connection, clock_cases, crc32c, discarded_suffix, lsn, position, selection_cases,
                   verify_result, wait_for, write_history)
 
 
@@ -77,9 +77,7 @@ def c_history(binary, root):
                             "-h", "127.0.0.1", "-U", "postgres", "-p", str(port)], check=True, timeout=120)
             base = lsn(db.query("SELECT pg_current_wal_insert_lsn()")[0][0])
             _, _, horizon, xids, names = write_history(db, port)
-            db.query("CREATE TABLE later (k integer)")
-            db.query("DELETE FROM events WHERE id=2")
-            db.query("INSERT INTO events VALUES (3,'excluded')")
+            discarded_suffix(db)
             ordered = list(c_records(db, base, horizon))
             (root / "outcomes.json").write_text(json.dumps(ordered, indent=2))
             assert [r["kind"] for r in ordered] == [

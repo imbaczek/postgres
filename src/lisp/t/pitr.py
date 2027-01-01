@@ -252,6 +252,14 @@ def source_database(root):
             yield source, db, archive
 
 
+def discarded_suffix(db):
+    """A later truncate on the parent must not invalidate child pages."""
+    db.query("CREATE TABLE later (k integer)")
+    db.query("DELETE FROM events WHERE id=2")
+    db.query("TRUNCATE events")
+    db.query("INSERT INTO events VALUES (3,'excluded')")
+
+
 def history(root, fixed_clock=False):
     with source_database(root) as (source, db, archive):
         backup_from(source, root / "base")
@@ -267,9 +275,7 @@ def history(root, fixed_clock=False):
         prior, update, horizon, xids, marks = write_history(db, source.port, set_clock if fixed_clock else None)
         db.query("CHECKPOINT")
         maximum = checkpoint_maximum(source.data)
-        db.query("CREATE TABLE later (k integer)")
-        db.query("DELETE FROM events WHERE id=2")
-        db.query("INSERT INTO events VALUES (3,'excluded')")
+        discarded_suffix(db)
         close_segment(db, archive, flush(db))
     ordered = prove_outcomes(archive, base, horizon, xids, marks)
     assert maximum == max(r["timestamp"] for r in ordered if r["kind"] != 22)

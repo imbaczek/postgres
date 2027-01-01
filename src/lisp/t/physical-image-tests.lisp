@@ -265,6 +265,58 @@
                       page))))))
         (ok (equalp bytes (pg::read-bounded-regular-file output (length bytes)))))))
 
+(defun send-backup-with-short-read (root path bytes pages cut outcome)
+  "Shorten the opened file after fstat and optionally restore its suffix
+after a positive, unaligned read. A changed suffix must fail the digest."
+  (pg::wal-atomic-write-bytes path bytes)
+  (let ((frames nil) (failure nil)
+                     (entry (list "base/1" (length bytes) (pg::physical-store-update-digest #xCBF29CE484222325 bytes))))
+    (flet ((emit (frame)
+             (push frame frames)
+             (case (code-char (aref frame 0))
+               (#\F (sb-posix:truncate path cut))
+               (#\D (when (and (= 2 (length frames)) (not (eq outcome :eof)))
+                      (let ((tail (subseq bytes cut)))
+                        (when (eq outcome :changed)
+                          (setf (aref tail 0) (logxor 1 (aref tail 0))))
+                        (with-open-file (out path :direction :output :if-exists :append
+                                                  :element-type '(unsigned-byte 8))
+                          (write-sequence tail out))))))))
+      (handler-case (pg::physical-backup-send-file root entry 1 #'emit :pages pages)
+        (error (c) (setf failure (princ-to-string c)))))
+    (values (nreverse frames) failure)))
+
+(deftest backup-file-resumes-partial-reads-without-referencing-a-partial-page
+    (with-physical-store-directory (root)
+      (let* ((size pg::+blcksz+)
+             (bytes (make-array (* 2 size) :element-type '(unsigned-byte 8)))
+             (path (merge-pathnames "base/1" root))
+             (pages (make-hash-table)))
+        (loop for i below (length bytes) do (setf (aref bytes i) (mod i 251)))
+        (dolist (offset (list 0 size))
+          (setf (gethash offset pages)
+                (pg::physical-store-update-digest-span #xCBF29CE484222325 bytes offset (+ offset size))))
+        (ensure-directories-exist path)
+        (dolist (cut (list 1 57 (1- size)))
+          (dolist (outcome '(:complete :eof :changed))
+            (multiple-value-bind (frames failure)
+                (send-backup-with-short-read root path bytes pages cut outcome)
+              (let ((tags (mapcar (lambda (frame) (code-char (aref frame 0))) frames)))
+                (ok (equalp (subseq bytes 0 cut) (subseq (second frames) 1)))
+                (ecase outcome
+                  (:complete
+                   (ok (null failure))
+                   (ok (equal tags '(#\F #\D #\D #\P #\E)))
+                   (ok (equalp (subseq bytes cut size) (subseq (third frames) 1)))
+                   (ok (equalp (pg::physical-backup-page-reference size (gethash size pages))
+                               (fourth frames))))
+                  (:eof
+                   (ok (equal tags '(#\F #\D)))
+                   (ok (search "was truncated" failure)))
+                  (:changed
+                   (ok (equal tags '(#\F #\D #\D #\P)))
+                   (ok (search "file changed" failure)))))))))))
+
 (deftest rewind-offline-archive-fallback-requires-a-missing-local-name
     (with-physical-store-directory (root)
       (let* ((pg::*pgdata* root)
