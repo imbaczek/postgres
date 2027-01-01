@@ -7,7 +7,8 @@ from subqueries import paired_statement as paired
 def check_qualification(peers):
     for sql in (
         "SELECT pg_catalog.pg_type.oid FROM pg_type WHERE oid=23",
-        "SELECT postgres.pg_catalog.pg_type.oid FROM pg_type WHERE oid=23",
+        "SELECT postgres.pg_catalog.pg_type.oid FROM postgres.pg_catalog.pg_type WHERE oid=23",
+        "SELECT postgres.public.arb_keys.* FROM postgres.public.arb_keys",
         "SELECT postgres.pg_catalog.lower('ABC')",
         "SELECT (SELECT pg_catalog.pg_type.oid FROM (SELECT 1 AS oid) pg_type) "
         "FROM pg_type WHERE oid=23",
@@ -26,6 +27,9 @@ def check_qualification(peers):
         ("SELECT public.pg_type.oid FROM pg_type", "42P01"),
         ("SELECT pg_catalog.pg_type.no_field FROM pg_type", "42703"),
         ("SELECT elsewhere.pg_catalog.pg_type.oid FROM pg_type", "0A000"),
+        ("SELECT a.b.c.lower('A')", "42601"),
+        ("SELECT wrong.public.arb_keys.id.extra", "42601"),
+        ("SELECT * FROM other.public.arb_keys", "0A000"),
         ("SELECT public.arb_keys.* FROM public.arb_keys AS arb_keys", "42P01"),
         ("SELECT public.arb_keys.id FROM public.arb_keys AS arb_keys", "42P01"),
         ("UPDATE public.arb_keys AS arb_keys SET amount=public.arb_keys.id", "42P01"),
@@ -60,6 +64,10 @@ def check(peers):
         ("SELECT * FROM pg_catalog.unnest(ARRAY[1],ARRAY[2])", "42883"),
         ("SELECT * FROM unnest(ARRAY[1],ARRAY[2]) AS u(a int,b int)", "42601"),
         ("SELECT * FROM unnest(ARRAY[1],NULL)", "42725"),
+        ("SELECT * FROM unnest(ARRAY[1],NULL) AS u(a int,b int)", "42725"),
+        ("SELECT * FROM unnest(1,2) WITH ORDINALITY AS u(a int,b int)", "42883"),
+        ("SELECT * FROM unnest(NULL) WITH ORDINALITY AS u(a int)", "42725"),
+        ("SELECT * FROM unnest(ARRAY[1]) WITH ORDINALITY AS u(a int)", "42601"),
         ("SELECT * FROM unnest(ARRAY[1],generate_series(1,2))", "42883"),
         ("SELECT * FROM unnest(ARRAY[1],ARRAY[generate_series(1,2)])", "0A000"),
         ("SELECT unnest FROM unnest(ARRAY[1],ARRAY[2])", "42702"),

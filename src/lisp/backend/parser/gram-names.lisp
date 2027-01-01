@@ -66,11 +66,10 @@
     (otherwise
      (ereport "42601" "improper qualified name (too many dotted names): ~{~a~^.~}" parts))))
 
-(defun parse-qualified-function-tail (parser database schema)
-  "Normalize the name after two qualifiers, leaving the opening parenthesis."
+(defun parse-database-qualified-name (parser database schema)
+  "Resolve a FROM relation or function after its database and schema."
   (let* ((quoted (token-quoted-p (pcur parser)))
          (parts (list* database schema (parse-reg-routine-name parser))))
-    (unless (punct-p parser #\() (syntax-error parser "expected a function call"))
     (multiple-value-bind (name schemas) (sql-reg-routine-name parts)
       (values name (first schemas) quoted))))
 

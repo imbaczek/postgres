@@ -27,7 +27,7 @@
                           (second direct-column))
                       0))))
 
-(defun analyze-from-call (raw alias definitions scope)
+(defun analyze-from-call (raw alias definitions scope &optional ordinality)
   "Analyze a top-level FROM call and attach any caller-supplied record descriptor."
   (let* ((analyzed (analyze-target (list :expr raw :alias alias) scope))
          (call (getf analyzed :expr))
@@ -42,6 +42,9 @@
     (when stored-set-p
       (setf (getf (cdddr call) :materialize-routine-set-p) t))
     (when definitions
+      (when ordinality
+        (ereport "42601" "WITH ORDINALITY cannot be used with a column definition list"
+                 :hint "Put the column definition list inside ROWS FROM()."))
       (cond ((not (eq (expr-type call) :record))
              (ereport "42601" "a column definition list is only allowed for functions returning \"record\""))
             ((getf properties :row-type-oid)
@@ -81,13 +84,15 @@ with NULL. Qualified and decorated calls go through ordinary lookup."
         (definitions (getf target :column-definitions)))
     (if (and (eq (first raw) :func) (equal (second raw) "unnest")
              (rest (third raw)) (null (cdddr raw)))
-        (progn
+        (let ((columns
+                (loop for arg in (third raw)
+                      append (analyze-from-call (list :func "unnest" (list arg) :schema "pg_catalog")
+                                                "unnest" nil scope))))
+          ;; C resolves the component calls before checking the outer list.
           (when definitions
             (ereport "42601" "UNNEST() with multiple arguments cannot have a column definition list"))
-          (loop for arg in (third raw)
-                append (analyze-from-call (list :func "unnest" (list arg) :schema "pg_catalog")
-                                          "unnest" nil scope)))
-        (analyze-from-call raw (getf target :function-alias) definitions scope))))
+          columns)
+        (analyze-from-call raw (getf target :function-alias) definitions scope (getf target :ordinality)))))
 
 (defun sql-composite-call-fields (raw scope)
   "Resolve fields without adding an executable call before the expanded fields."

@@ -710,14 +710,18 @@ Keep a qualified table name intact through lexical resolution, including
 the outer scopes of a correlated subquery."
   (let* ((quoted (token-quoted-p (pcur p)))
          (field (unless (match-op p "*") (pident p))))
-    (when (and field (or (punct-p p #\() (punct-p p #\.)))
+    (when (and field (match-punct p #\())
       (require-current-database-reference (list schema relation field))
-      (when (match-punct p #\()
-        (return-from parse-qualified-expression-tail
-          (parse-function-call p field relation nil nil quoted)))
-      (pnext p)
-      (setf schema relation relation field
-            field (unless (match-op p "*") (pident p))))
+      (return-from parse-qualified-expression-tail
+        (parse-function-call p field relation nil nil quoted)))
+    (when (and field (match-punct p #\.))
+      (let ((column (unless (match-op p "*") (pident p))))
+        ;; Four parts are legal only for a column. Reject excess names
+        ;; before reporting a cross-database reference.
+        (when (or (punct-p p #\() (punct-p p #\.))
+          (syntax-error p "improper qualified name (too many dotted names)"))
+        (require-current-database-reference (list schema relation field (or column "*")))
+        (setf schema relation relation field field column)))
     (let ((reference (make-sql-relation-name :schema schema :name relation)))
       (if field (list :column reference field) (list :whole-row reference)))))
 

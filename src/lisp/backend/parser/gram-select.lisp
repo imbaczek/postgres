@@ -273,7 +273,7 @@ A cast or subscript can bind more tightly than a leading sign."
            (schema (when (match-punct p #\.)
                      (prog1 name (setf name (pident p))))))
       (when (and schema (match-punct p #\.))
-        (multiple-value-setq (name schema quoted-p) (parse-qualified-function-tail p schema name)))
+        (multiple-value-setq (name schema quoted-p) (parse-database-qualified-name p schema name)))
       (if (match-punct p #\()
           (let* ((call (parse-function-call p name schema nil t quoted-p))
                  (ordinality (when (match-kw p "with")
@@ -321,8 +321,7 @@ A cast or subscript can bind more tightly than a leading sign."
               (when (and bare-definition-p (not fields))
                 (syntax-error p "expected a column definition list"))
               (when (and fields (getf query :ordinality))
-                (ereport "42601" "WITH ORDINALITY cannot be used with a column definition list"
-                         :hint "Put the column definition list inside ROWS FROM()."))
+                (setf (getf function-target :ordinality) t))
               (setf (getf function-target :column-definitions) fields
                     (first (getf query :targets)) function-target
                     (getf query :column-aliases) aliases))
