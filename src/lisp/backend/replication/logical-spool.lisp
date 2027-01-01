@@ -44,34 +44,43 @@ only after a second encoding has matched both measurements."
             (logical-spool-write-measured spool size checksum #'encode))))))
   (values))
 
+(defun logical-encode-bounded (change buffer room &optional overflow-sink)
+  "Encode at most ROOM bytes into BUFFER and return the byte count.
+On a measuring pass, an event that does not fit goes to OVERFLOW-SINK
+including its prefix. On a replay pass ROOM is the measured size and
+there is no overflow sink. Fail before copying any part past that bound."
+  (declare (type (simple-array (unsigned-byte 8) (*)) buffer)
+           (type fixnum room))
+  (let ((used 0) (overflow nil))
+    (declare (type fixnum used))
+    (flet ((emit (part)
+             (cond (overflow (funcall overflow-sink part))
+                   ((and (integerp part) (< used room))
+                    (setf (aref buffer used) part)
+                    (incf used))
+                   ((and (not (integerp part)) (<= (+ used (length part)) room))
+                    (replace buffer part :start1 used)
+                    (incf used (length part)))
+                   (overflow-sink
+                    (setf overflow t)
+                    (funcall overflow-sink (subseq buffer 0 used))
+                    (funcall overflow-sink part))
+                   (t (ereport "54000" "logical event exceeds its measured size")))))
+      (declare (dynamic-extent #'emit))
+      (logical-encode-change change #'emit))
+    (unless overflow used)))
+
 (defun logical-measure-change (change limit available)
-  "Keep a small resident event as an owned snapshot on its measuring pass.
-The ordinary counting sink does not retain bytes. For an oversized event,
-feed it the bounded prefix and keep streaming, preserving the original limit
-and the checksum for the second pass without re-reading any source fields."
+  "Capture a small resident event on its measuring pass. Larger events
+use the streaming counter and checksum without retaining the whole input."
   (multiple-value-bind (counter metrics) (logical-encoding-sink limit)
     (let ((room (min limit available 1024)))
       (if (plusp room)
-          (let ((prefix (make-array 1024 :element-type '(unsigned-byte 8)))
-                (used 0)
-                (overflow nil))
-            (declare (dynamic-extent prefix) (type (integer 0 1024) used))
-            (flet ((emit (part)
-                     (cond (overflow (funcall counter part))
-                           ((and (integerp part) (< used room))
-                            (setf (aref prefix used) part)
-                            (incf used))
-                           ((and (not (integerp part)) (<= (+ used (length part)) room))
-                            (replace prefix part :start1 used)
-                            (incf used (length part)))
-                           (t
-                            (setf overflow t)
-                            (funcall counter (subseq prefix 0 used))
-                            (funcall counter part)))))
-              (declare (dynamic-extent #'emit))
-              (logical-encode-change change #'emit))
-            (unless overflow
-              (return-from logical-measure-change (values used nil (subseq prefix 0 used)))))
+          (let ((prefix (make-array 1024 :element-type '(unsigned-byte 8))))
+            (declare (dynamic-extent prefix))
+            (let ((size (logical-encode-bounded change prefix room counter)))
+              (when size
+                (return-from logical-measure-change (values size nil (subseq prefix 0 size))))))
           (logical-encode-change change counter)))
     (funcall metrics)))
 
@@ -90,9 +99,9 @@ against the measured size and CRC, including the forced mutation test path."
         (cond (snapshot (logical-spool-append spool snapshot))
               ((and (null (logical-spool-stream spool))
                     (<= (+ (logical-spool-bytes spool) size) *logical-capture-memory-bytes*))
-               (let* ((buffer (make-array size :element-type '(unsigned-byte 8) :adjustable t :fill-pointer 0))
-                      (event (logical-encode-change change buffer)))
-                 (unless (and (= (length event) size) (= (wal-crc32 event) checksum))
+               (let ((event (make-array size :element-type '(unsigned-byte 8))))
+                 (unless (and (= (logical-encode-bounded change event size) size)
+                              (= (wal-crc32 event) checksum))
                    (error "logical event changed during encoding"))
                  (logical-spool-append spool event)))
               (t

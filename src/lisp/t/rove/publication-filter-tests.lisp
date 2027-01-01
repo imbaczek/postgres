@@ -174,6 +174,26 @@
                    (error (condition) (search "membership changed" (princ-to-string condition))))))
       (rove:ok (equal members (logical-subscription-options-publication-members options)))))
 
+(defclass stalled-publication-input (sb-gray:fundamental-binary-input-stream) ())
+
+(defmethod sb-gray:stream-read-byte ((stream stalled-publication-input))
+  (declare (ignore stream))
+  (error 'sb-ext:timeout))
+
+(rove:deftest standard-stream-times-out-before-commit
+    (let* ((input (make-instance 'stalled-publication-input))
+           (monitor (make-pg-client :stream (make-two-way-stream input (make-broadcast-stream))))
+           (options (make-logical-subscription-options :mode :standard :publication "pub"))
+           (runtime (make-logical-subscription-runtime
+                     :options options :current-lsn 23 :transaction-open-p t :final-lsn 41
+                     :publication-monitor monitor))
+           (message (handler-case (logical-apply-stream-operation runtime '(#\C 42 41) 102)
+                      (error (c) (princ-to-string c)))))
+      (rove:ok (equal message "standard publication check timed out"))
+      (rove:ok (= 23 (logical-subscription-runtime-current-lsn runtime)))
+      (rove:ok (null (logical-subscription-runtime-publication-check-time runtime)))
+      (rove:ok (logical-subscription-runtime-transaction-open-p runtime))))
+
 (rove:deftest standard-stream-rechecks-commit-after-a-recent-probe
     ;; Model a publisher returning zero memberships. Only an explicit probe
     ;; can report this error because there is no usable target connection.
@@ -247,3 +267,37 @@
              (rove:ok (zerop (logical-spool-count spool)))
              (rove:ok (zerop (logical-spool-bytes spool))))
         (close-logical-spool spool)))))
+
+(rove:deftest publication-spool-checks-resident-admission-boundary
+    ;; The admission callback runs after sizing. A short event is already
+    ;; captured. A longer event must fit and reproduce the measured bytes.
+    (dolist (size '(1024 1025))
+      (dolist (delta '(-1 0 65536))
+        (let* ((*logical-capture-memory-bytes* size)
+               (row (vector 7 11 ""))
+               (change (logical-test-change :insert 11 702 :new-values row))
+               (n (- size (length (logical-encode-change change))))
+               (spool (make-logical-spool))
+               (measured nil))
+          (setf (aref row 2) (make-string n :initial-element #\x))
+          (flet ((mutate (length)
+                   (setf measured length
+                         (aref row 2) (make-string (+ n delta) :initial-element #\y))))
+            (unwind-protect
+                 (let* ((expected (logical-encode-change change))
+                        (outcome (handler-case
+                                     (logical-spool-append-change spool change size :after-measure #'mutate)
+                                   (pg-error (c) (pg-error-sqlstate c))
+                                   (error (c) (princ-to-string c)))))
+                   (rove:ok (eql measured size))
+                   (cond ((= size 1024)
+                          (rove:ok (eql outcome size))
+                          (logical-spool-seal spool)
+                          (rove:ok (null (logical-spool-stream spool)))
+                          (rove:ok (equalp (logical-spool-events-in-order spool) (list expected))))
+                         (t
+                          (rove:ok (equal outcome (if (plusp delta) "54000" "logical event changed during encoding")))
+                          (rove:ok (logical-spool-failed-p spool))
+                          (rove:ok (zerop (logical-spool-count spool)))
+                          (rove:ok (zerop (logical-spool-bytes spool))))))
+              (close-logical-spool spool)))))))
