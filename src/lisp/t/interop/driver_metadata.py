@@ -132,6 +132,20 @@ def check_boolean_aggregates(peers):
         ("SELECT bool_or(false) FILTER (WHERE 1)", "42804"),
     ):
         paired(peers, sql, state)
+    for sql in (
+        "CREATE TABLE flags(i int,b bool,j bigint)",
+        "INSERT INTO flags VALUES (19,false,NULL),(0,NULL,5),(-1,true,2),(0,false,NULL),(0,NULL,-1)",
+        "SELECT count(*),sum(i+1),bool_or(b),bool_and(NOT b),every(j>0) FROM flags",
+        "SELECT i%3,count(*),sum(i+1),bool_or(b),bool_and(NOT b),every(j>0) FROM flags "
+        "GROUP BY i%3 ORDER BY 1",
+        "SELECT bool_and(b) FROM flags",
+        "SELECT bool_or(i=0 OR 19/i>1),bool_and(i<>0 AND 19/i>1) FROM flags",
+        "SELECT every(19/i>1) FILTER (WHERE i<>0),count(*) FROM flags",
+    ):
+        paired(peers, sql)
+    paired(peers, "SELECT bool_and(19/i>1),max(i+2147483647) FROM flags", "22003")
+    paired(peers, "SELECT bool_and(19/i>1) FROM flags", "22012")
+    paired(peers, "DROP TABLE flags")
     sql = "SELECT bool_and($1),bool_or($2),every($3)"
     name = b"boolean_aggregates"
     assert compare(peers, [parse(sql, name=name)], sql) == [(b"1", b""), (b"Z", b"I")]

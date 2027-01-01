@@ -215,6 +215,30 @@ tuples use the ordinary decoder through the same last required column."
      (aggregate-prefix-fallback columns row layout)
      slots)))
 
+(defun make-computed-aggregate-reader (columns descriptors)
+  "Project bound scalar arguments while visiting a fixed-width tuple.
+Only context-free readers may run under the page lease. Return a vector
+even for one argument, since a bare SQL false would reject the row."
+  (when (every #'plain-scalar-aggregate-p descriptors)
+    (let ((layout (make-fixed-heap-row-layout columns)))
+      (when layout
+        (let* ((size (length descriptors))
+               (scratch (make-array size :initial-element +null+)))
+          (multiple-value-bind (evaluate needs-context)
+              (bind-ungrouped-scalar-inputs descriptors scratch)
+            (unless needs-context
+              (multiple-value-bind (reader fallback) (make-fixed-aggregate-reader columns layout nil)
+                (values
+                 (lambda (page start limit infomask)
+                   (let ((row (funcall reader page start limit infomask)))
+                     (when row
+                       (funcall evaluate row)
+                       (values scratch t))))
+                 (lambda (page start limit)
+                   (funcall evaluate (funcall fallback page start limit))
+                   scratch)
+                 (coerce (loop for i below size collect i) 'simple-vector))))))))))
+
 (defun make-bitmap-count-iterator (table path snapshot reader fallback)
   "Apply the full scalar predicate to each visible candidate. As with
 the heap reduction, return one count to the plain COUNT(*) consumer."
@@ -298,12 +322,10 @@ accepts COUNT(*) markers."
       (let* ((column (if filtered (shared-aggregate-column descriptors)
                          (shared-aggregate-column descriptors '(:int2 :int4 :int8 :uuid :float4 :float8 :numeric :text :varchar))))
              (slot (and column (1- (second column))))
-             (table (getf relation :table))
+             (table (direct-aggregate-scan-table relation))
              (columns (and table (pg-class-columns table)))
              (snapshot *current-snapshot*))
-        (when (and table (not (getf relation :partition-slots))
-                   (not (getf relation :row-source)) (not (getf relation :virtual-p))
-                   (not (getf relation :join-order-base)) (notany #'pg-column-dropped-p columns))
+        (when table
           ;; Even a shared column benefits from typed transitions when
           ;; a scalar read would allocate a UUID or box a wide number.
           (let ((typed (and (not metadata)
@@ -323,7 +345,9 @@ accepts COUNT(*) markers."
                              (and slot (< -1 slot (length columns))
                                   (eq (expr-type column) (pg-column-type (aref columns slot)))))
                          (make-aggregate-value-reader table slot (and filtered (second child)) snapshot))
-                        (layout (make-fixed-aggregate-reader columns layout arguments)))
+                        (layout (make-fixed-aggregate-reader columns layout arguments))
+                        ((and (not filtered) (not metadata))
+                         (make-computed-aggregate-reader columns descriptors)))
                 (when reader
                   (when bitmap-count
                     (return-from make-scalar-heap-reduction

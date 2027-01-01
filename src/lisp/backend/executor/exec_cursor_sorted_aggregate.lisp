@@ -2,11 +2,21 @@
 
 (in-package #:pg)
 
+(defun direct-aggregate-scan-table (relation)
+  "Return the table when each slot is already in heap order. Other sources
+need the usual materialization, leaf remapping or join row placement."
+  (let ((table (getf relation :table)))
+    (when (and table (not (getf relation :partition-slots))
+               (not (getf relation :row-source)) (not (getf relation :virtual-p))
+               (not (getf relation :join-order-base))
+               (notany #'pg-column-dropped-p (pg-class-columns table)))
+      table)))
+
 (defun grouped-scan-prefix-layout (columns groups descriptors)
   "Find a fixed prefix covering direct group keys and plain aggregate inputs.
 The aggregate copies these values into its own row before advancing the scan."
   (multiple-value-bind (slots width) (plain-aggregate-slots groups descriptors)
-    (when (and slots (< width (length columns)) (notany #'pg-column-dropped-p columns))
+    (when (and slots (< width (length columns)))
       (make-fixed-heap-row-layout (subseq columns 0 width)))))
 
 (defun make-sorted-aggregate-input (child relations groups descriptors)
@@ -54,16 +64,17 @@ only one input column is needed by a SUM or shared integer transitions."
              child (make-physical-filter-iterator child relations nil nil #'join-input))
             (join-input child relations)))))
   (when (and groups (eq (first child) :seq-scan) (not *datum-origin-capture*)
-             (not *select-toast-slice-plan*))
+             (not *select-toast-slice-plan*) (every #'plain-scalar-aggregate-p descriptors))
     (let* ((relation (physical-scan-relation child relations))
-           (table (getf relation :table))
-           (layout (and table (not (getf relation :row-source))
-                        (grouped-scan-prefix-layout (pg-class-columns table) groups descriptors))))
-      (when layout
-        (return-from make-sorted-aggregate-input
-          (instrument-physical-plan-iterator
-           child (make-sequential-select-scan-iterator child relations relation
-                                                       :reuse-row-p t :prefix-layout layout))))))
+           (table (direct-aggregate-scan-table relation)))
+      (when table
+        ;; The sort retains its own projection. Computed keys may read
+        ;; any column, but the scan can still reuse the input vector.
+        (let ((layout (grouped-scan-prefix-layout (pg-class-columns table) groups descriptors)))
+          (return-from make-sorted-aggregate-input
+            (instrument-physical-plan-iterator
+             child (make-sequential-select-scan-iterator child relations relation
+                                                         :reuse-row-p t :prefix-layout layout)))))))
   (let* ((expression (and (null groups) (not *datum-origin-capture*) (eq (first child) :seq-scan)
                           (or (getf (ungrouped-sum-descriptor groups descriptors) :input)
                               (shared-aggregate-column descriptors))))

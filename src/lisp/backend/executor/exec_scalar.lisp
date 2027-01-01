@@ -188,8 +188,8 @@ A missing evaluator on either side declines the entire optimization."
     (:binop (and (eq (expr-type expression) :bool)
                  (simple-scalar-expression-p expression t :native-integer-calls)))))
 
-(defun bind-integer-comparison-value (expression)
-  "Keep SQL UNKNOWN distinct from false for consumers such as Boolean aggregates."
+(defun bind-integer-row-comparison (expression)
+  "Bind the checked comparisons once. Preserve SQL UNKNOWN until the final test."
   (when (integer-row-comparison-p expression)
     (labels ((bind-term (term)
                (if (eq (first term) :binop)
@@ -197,12 +197,8 @@ A missing evaluator on either side declines the entire optimization."
                    (bind-row-boolean-operation (first term)
                                                (bind-term (second term))
                                                (bind-term (third term))))))
-      (bind-term expression))))
-
-(defun bind-integer-row-comparison (expression)
-  "Reject both false and UNKNOWN at a filter boundary."
-  (let ((evaluate (bind-integer-comparison-value expression)))
-    (when evaluate (lambda (row) (true-p (funcall evaluate row))))))
+      (let ((evaluate (bind-term expression)))
+        (when evaluate (lambda (row) (true-p (funcall evaluate row))))))))
 
 (defun signed-integer-filter-operator (operator reversed-p)
   "Return the predicate and, for an ordering comparison, its column-first operator.
