@@ -225,8 +225,10 @@ HANDLE-SIMPLE-QUERY-FRAME so decoding occurs after admission."
   :continue)
 
 (defun handle-extended-implicit-simple-query (stream type-byte length-bytes payload)
-  "Run a Simple Query while an extended implicit transaction is still open."
-  (let ((state *extended-query-state*) (backend *backend*) (completed nil) (cleaned nil))
+  "Finish the pipeline at Query completion, even for an empty query.
+The simple executor owns the last tag and commit, as in finish_xact_command.
+BEGIN can instead promote the transaction to an explicit block."
+  (let ((state *extended-query-state*) (backend *backend*) (completed nil))
     (with-backend-query-execution (:backend backend :cleanup :dispatch)
       (let* ((message (decode-frontend-message type-byte length-bytes payload))
              (query (query-string message)))
@@ -254,39 +256,17 @@ HANDLE-SIMPLE-QUERY-FRAME so decoding occurs after admission."
                                      (make-condition 'pg-error :sqlstate "0A000"
                                                                :message "mixed query suffix cannot run during reload drain")))))
           (when parsed-p
-            (let ((*extended-simple-multi-p* (not (null (rest statements))))
-                  (*deferred-command-completes* nil))
-              (multiple-value-bind (result ok)
-                  (exec-simple-query stream query :statements statements
-                                                  :start-execution-p nil :finish-execution-p nil)
-                (declare (ignore result))
-                (setf completed ok))
-              (when completed
-                (handler-case
-                    (progn
-                      (when (and *extended-simple-multi-p*
-                                 (eq (backend-state backend) :in-progress)
-                                 (not (backend-explicit backend)))
-                        (commit-transaction))
-                      (dolist (response (nreverse *deferred-command-completes*))
-                        (apply #'send-command-complete response)))
-                  (error (condition)
-                    (when (fatal-error-p condition) (error condition))
-                    (setf completed nil)
-                    (unless (backend-explicit backend)
-                      (abort-and-restore-session backend stream))
-                    (clear-backend-extended-portals)
-                    (setf (extended-query-state-implicit-p state) nil cleaned t)
-                    (send-error-response stream condition))))))
-          (unless (or completed cleaned)
-            (unless (backend-explicit backend)
-              (abort-and-restore-session backend stream)))
-          (when (or (not completed) (eq (backend-state backend) :idle)
-                    (backend-explicit backend))
-            (setf (extended-query-state-implicit-p state) nil
-                  (extended-query-state-executed-in-cycle-p state) nil)
-            (when (or (not completed) (eq (backend-state backend) :idle))
-              (clear-backend-extended-portals)))
+            (setf completed
+                  (nth-value 1 (exec-simple-query stream query :statements statements
+                                                               :pipelined-p t
+                                                               :start-execution-p nil :finish-execution-p nil))))
+          (unless (or completed (backend-explicit backend))
+            (abort-and-restore-session backend stream))
+          (setf (extended-query-state-implicit-p state) nil
+                (extended-query-state-in-cycle-p state) nil
+                (extended-query-state-executed-in-cycle-p state) nil)
+          (when (or (not completed) (eq (backend-state backend) :idle))
+            (clear-backend-extended-portals))
           (send-ready-for-query stream (transaction-status-char))))))
   :continue)
 

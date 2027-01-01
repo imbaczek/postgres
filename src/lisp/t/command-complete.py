@@ -3,6 +3,7 @@
 Run from any directory with python3 src/lisp/t/command-complete.py.
 Uses a disposable server, the existing WAL barrier, and the wire test client.
 """
+from contextlib import closing
 import os
 from pathlib import Path
 import select
@@ -178,6 +179,53 @@ def check_batch_flush(server, connection, marker, resume):
     assert connection.query("SELECT id FROM completion_rows ORDER BY id") == [["1"], ["6"]]
 
 
+def pipeline_insert(connection, row):
+    connection.socket.sendall(
+        parse(f"INSERT INTO completion_rows VALUES({row})") + bind()
+        + frame(b"E", b"\0" + struct.pack("!I", 0)) + frame(b"H", b""))
+    assert connection.receive() == (b"1", b"")
+    assert connection.receive() == (b"2", b"")
+    assert connection.receive() == (b"C", b"INSERT 0 1\0")
+
+
+def check_pipeline_query(server, connection):
+    # libpq_pipeline.c test_pipeline_simple_query exits pipeline mode after
+    # Flush. The next simple Query must commit the INSERT even without Sync.
+    sql = "SELECT id FROM completion_rows WHERE id >= 7 ORDER BY id"
+    with closing(Connection(server.port)) as observer:
+        pipeline_insert(connection, 7)
+        assert observer.query(sql) == []
+        assert connection.query(sql) == [["7"]]
+        assert connection.commands == ["SELECT 1"]
+        assert connection.ready_status == b"I"
+        assert observer.query(sql) == [["7"]]
+        connection.send(b"S", b"")
+        assert connection.receive() == (b"Z", b"I")
+
+        # A failed Query and a block promoted to explicit BEGIN must still
+        # be able to roll back the preceding Execute.
+        pipeline_insert(connection, 8)
+        assert connection.observe("SELECT 1 / 0") == ("error", "22012")
+        assert connection.ready_status == b"I"
+        pipeline_insert(connection, 9)
+        connection.send(b"Q", b"BEGIN\0")
+        assert connection.receive() == (b"C", b"BEGIN\0")
+        assert connection.receive() == (b"Z", b"T")
+        assert connection.query(sql) == [["7"], ["9"]]
+        connection.query("ROLLBACK")
+        assert observer.query(sql) == [["7"]]
+
+        pipeline_insert(connection, 10)
+        connection.send(b"Q", b"\0")
+        assert connection.receive() == (b"I", b"")
+        assert connection.receive() == (b"Z", b"I")
+        # Crash with the original socket open, before any Sync or Terminate.
+        server.stop(immediate=True)
+    server.start()
+    with closing(Connection(server.port)) as after:
+        assert after.query(sql) == [["7"], ["10"]]
+
+
 def run():
     server = OwnedLisp()
     connection = None
@@ -217,12 +265,7 @@ def run():
         connection.query("ROLLBACK")
         assert connection.query("SELECT id FROM completion_rows") == [["1"]]
         # Extended Execute completes before Sync commits its implicit block.
-        connection.socket.sendall(
-            parse("INSERT INTO completion_rows VALUES(3)") + bind()
-            + frame(b"E", b"\0" + struct.pack("!I", 0)) + frame(b"H", b""))
-        assert connection.receive() == (b"1", b"")
-        assert connection.receive() == (b"2", b"")
-        assert connection.receive() == (b"C", b"INSERT 0 1\0")
+        pipeline_insert(connection, 3)
         # End that block and execute another transaction control command in
         # the same simple-query message: its outer deferred tag must survive.
         connection.send(b"Q", b"ROLLBACK; COMMIT\0")
@@ -256,6 +299,7 @@ def run():
             server.control("(setf (symbol-function 'pg::commit-transaction) pg::*completion-test-commit*)")
         assert connection.query("SELECT id FROM completion_rows") == [["1"]]
         check_batch_flush(server, connection, marker, resume)
+        check_pipeline_query(server, connection)
         print("command-complete: passed (WAL barrier, recovery, commit error, explicit, batch and extended boundaries)")
     finally:
         if resume.parent.exists():

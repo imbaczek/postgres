@@ -655,40 +655,47 @@
         (when (probe-file path) (delete-file path)))))
 
 (rove:deftest test-extended-mixed-commit-failure-defers-final-tag
-    (let* ((*backend* (make-backend :state :in-progress :implicit-query-block t))
-           (*extended-query-state* (make-extended-query-state :implicit-p t))
-           (path (merge-pathnames (format nil "pg-mixed-error-~d-~d" (sb-posix:getpid) (random 1000000))
-                                  (uiop:temporary-directory)))
-           (original-execute (symbol-function 'execute-statement))
-           (original-commit (symbol-function 'commit-transaction))
-           (original-abort (symbol-function 'abort-transaction))
-           (original-restore (symbol-function 'restore-session-settings))
-           (query "select 1; select 2")
-           (aborted nil) (types nil))
-      (unwind-protect
-           (progn
-             (setf (symbol-function 'execute-statement)
-                   (lambda (stream ast) (declare (ignore ast)) (send-command-complete stream "SELECT 1"))
-                   (symbol-function 'commit-transaction) (lambda () (error "injected commit failure"))
-                   (symbol-function 'abort-transaction) (lambda () (setf aborted t) (set-backend-state *backend* :idle))
-                   (symbol-function 'restore-session-settings) (lambda (&rest ignored) (declare (ignore ignored))))
-             (with-open-file (out path :direction :output :element-type '(unsigned-byte 8) :if-exists :supersede)
-               (let* ((bytes (string->bytes query))
-                      (payload (make-array (1+ (length bytes)) :element-type '(unsigned-byte 8)
-                                                               :initial-element 0)))
-                 (replace payload bytes)
-                 (handle-extended-implicit-simple-query out (char-code #\Q)
-                                                        (u32-to-bytes (+ 4 (length payload))) payload)))
-             (with-open-file (in path :direction :input :element-type '(unsigned-byte 8))
-               (loop for (type length payload) = (multiple-value-list (read-message-frame in))
-                     while type do (push (code-char type) types)))
-             (rove:ok aborted)
-             (rove:ok (equal (remove #\S (nreverse types)) '(#\C #\E #\Z))))
-        (setf (symbol-function 'execute-statement) original-execute
-              (symbol-function 'commit-transaction) original-commit
-              (symbol-function 'abort-transaction) original-abort
-              (symbol-function 'restore-session-settings) original-restore)
-        (when (probe-file path) (delete-file path)))))
+    (dolist (case '(("select 1; select 2" (#\C #\E #\Z))
+                    ("select 1" (#\E #\Z))
+                    ("" (#\E #\Z))))
+      (let* ((*backend* (make-backend :state :in-progress :implicit-query-block t))
+             (*extended-query-state* (make-extended-query-state :implicit-p t :in-cycle-p t
+                                                                :executed-in-cycle-p t))
+             (path (merge-pathnames (format nil "pg-mixed-error-~d-~d" (sb-posix:getpid) (random 1000000))
+                                    (uiop:temporary-directory)))
+             (original-execute (symbol-function 'execute-statement))
+             (original-commit (symbol-function 'commit-transaction))
+             (original-abort (symbol-function 'abort-transaction))
+             (original-restore (symbol-function 'restore-session-settings))
+             (query (first case))
+             (aborted nil) (types nil))
+        (unwind-protect
+             (progn
+               (setf (symbol-function 'execute-statement)
+                     (lambda (stream ast) (declare (ignore ast)) (send-command-complete stream "SELECT 1"))
+                     (symbol-function 'commit-transaction) (lambda () (error "injected commit failure"))
+                     (symbol-function 'abort-transaction) (lambda () (setf aborted t) (set-backend-state *backend* :idle))
+                     (symbol-function 'restore-session-settings) (lambda (&rest ignored) (declare (ignore ignored))))
+               (with-open-file (out path :direction :output :element-type '(unsigned-byte 8) :if-exists :supersede)
+                 (let* ((bytes (string->bytes query))
+                        (payload (make-array (1+ (length bytes)) :element-type '(unsigned-byte 8)
+                                                                 :initial-element 0)))
+                   (replace payload bytes)
+                   (handle-extended-implicit-simple-query out (char-code #\Q)
+                                                          (u32-to-bytes (+ 4 (length payload))) payload)))
+               (with-open-file (in path :direction :input :element-type '(unsigned-byte 8))
+                 (loop for (type length payload) = (multiple-value-list (read-message-frame in))
+                       while type do (push (code-char type) types)))
+               (rove:ok aborted)
+               (rove:ok (not (extended-query-state-implicit-p *extended-query-state*)))
+               (rove:ok (not (extended-query-state-in-cycle-p *extended-query-state*)))
+               (rove:ok (not (extended-query-state-executed-in-cycle-p *extended-query-state*)))
+               (rove:ok (equal (remove #\S (nreverse types)) (second case)) (format nil "commit failure after ~s" query)))
+          (setf (symbol-function 'execute-statement) original-execute
+                (symbol-function 'commit-transaction) original-commit
+                (symbol-function 'abort-transaction) original-abort
+                (symbol-function 'restore-session-settings) original-restore)
+          (when (probe-file path) (delete-file path))))))
 
 (rove:deftest test-large-quoted-token-exact-decoding
     (dolist (entry (list (list "''" #\' "" 2)

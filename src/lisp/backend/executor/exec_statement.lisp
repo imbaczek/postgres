@@ -81,8 +81,6 @@
                               :declare-cursor :fetch-cursor :move-cursor :close-cursor :deallocate))))
               statements)))
 
-(defvar *extended-simple-multi-p* nil)
-
 (defun execute-simple-query-statement (stream ast)
   "Withhold a standalone autocommit tag until execution and commit succeed."
   (if (or *defer-command-complete-p*
@@ -121,16 +119,14 @@ Advance the command ID after each successful non-transaction statement."
                       (incf (backend-command-id *backend*))))
                (clear-statement-timeout)))))
 
-(defun execute-simple-query-statements (stream statements)
-  "Execute a supported multi-statement message with implicit transaction boundaries."
+(defun execute-simple-query-statements (stream statements &optional pipelined-p)
+  "A Query following Execute inherits its implicit block until the last command.
+Only start a fresh block for a supported batch or after a transaction command."
   (check-rewind-sql-statements statements)
   (when (rest statements)
     (let ((concurrent (find-if #'concurrent-index-ddl-p statements)))
       (when concurrent (check-concurrent-index-transaction concurrent t))))
-  (when *extended-simple-multi-p*
-    (return-from execute-simple-query-statements
-      (execute-query-statements stream statements t)))
-  (if (implicit-query-block-statements-p statements)
+  (if (or pipelined-p (implicit-query-block-statements-p statements))
       (let ((*deferred-command-completes* nil)
             (complete-p nil))
         (sb-sys:without-interrupts
@@ -155,7 +151,7 @@ Advance the command ID after each successful non-transaction statement."
       (execute-query-statements stream statements nil)))
 
 (defun exec-simple-query (stream query &key (start-execution-p t) (finish-execution-p t)
-                                         (statements nil statements-p) prepare-only-p)
+                                         (statements nil statements-p) prepare-only-p pipelined-p)
   (with-backend-query-execution (:start start-execution-p :finish finish-execution-p)
     (let ((completed-p nil) (result nil))
       (unwind-protect
@@ -172,10 +168,13 @@ Advance the command ID after each successful non-transaction statement."
                                  (t (parse-simple-message query)))
                          (check-for-interrupts)
                          (prog1
-                             (cond
-                               (prepare-only-p stmts)
-                               ((null stmts) (send-empty-query-response stream))
-                               (t (execute-simple-query-statements stream stmts)))
+                             (if prepare-only-p
+                                 stmts
+                                 (progn
+                                   (when (or stmts pipelined-p)
+                                     (execute-simple-query-statements stream stmts pipelined-p))
+                                   ;; EmptyQueryResponse also follows a successful commit.
+                                   (unless stmts (send-empty-query-response stream))))
                            (setf completed-p t))))
                    (pg-error (e)
                      (clear-statement-timeout)
