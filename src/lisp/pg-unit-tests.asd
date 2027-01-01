@@ -93,6 +93,7 @@
                (:file "t/rove/logical-extended-protocol-tests")
                (:file "t/rove/logical-client-transport-tests")
                (:file "t/rove/logical-publisher-tests")
+               (:file "t/rove/publication-filter-tests")
                (:file "t/rove/logical-subscription-tests")
                (:file "t/rove/logical-spool-tests")
                (:file "t/rove/logical-slot-reader-tests")

@@ -20,15 +20,42 @@
 
 (defun logical-table-replica-identity (table &optional (indexes (table-indexes table)))
   "Choose the primary or otherwise unambiguous unique index for pgoutput K."
-  (let* ((primary (find-if (lambda (index)
-                             (and (pg-index-primary-p index)
-                                  (logical-identity-index-usable-p index table)))
-                           indexes))
-         (index (or primary
+  (let* ((primary (table-primary-index table indexes))
+         (index (or (and primary (logical-identity-index-usable-p primary table) primary)
                     (find-if (lambda (candidate)
                                (logical-identity-index-usable-p candidate table))
                              indexes))))
     (and index (copy-list (pg-index-columns index)))))
+
+(defun check-publication-filter-identity (filter keys table kind)
+  "CheckCmdReplicaIdentity needs to reconstruct OLD using the default key.
+A missing column is an error even in a publication which also publishes inserts."
+  (when (and filter
+             (some-local-plan-expression
+              (lambda (node descend)
+                (declare (ignore descend))
+                (and (eq (first node) :col) (not (member (second node) keys))))
+              filter))
+    (ereport "42P10" "cannot ~a table ~s"
+             (if (eq kind :update) "update" "delete from") (pg-class-name table)
+             :detail "Column used in the publication WHERE expression is not part of the replica identity.")))
+
+(defun check-publication-change (table kind publications)
+  "Check eligibility before the first row, independently of slot activity.
+An invalid filter takes precedence over an absent identity across publications."
+  (let ((published nil) (keys nil))
+    (loop for publication being the hash-values of publications
+          when (member kind (pg-publication-publish-actions publication))
+            do (let ((entry (publication-table-entry publication (pg-class-name table))))
+                 (when entry
+                   (unless published
+                     (let ((primary (table-primary-index table)))
+                       (setf published t keys (when primary (pg-index-columns primary)))))
+                   (check-publication-filter-identity (getf entry :filter) keys table kind))))
+    (when (and published (null keys))
+      (ereport "55000" "cannot ~a table ~s because it does not have a replica identity and publishes ~as"
+               (if (eq kind :update) "update" "delete from") (pg-class-name table)
+               (if (eq kind :update) "update" "delete")))))
 
 (defun logical-capture-publications (tables kind)
   "Freeze selection at the successful mutation's writer-lock linearization point."

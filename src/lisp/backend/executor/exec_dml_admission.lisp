@@ -49,20 +49,23 @@
   (revalidate-select-relations relations)
   relations)
 
+(defun dml-target-actions (prepared)
+  "Return every possible command, including arms that find no rows."
+  (ecase (getf prepared :dml-type)
+    (:update '(:update))
+    (:delete '(:delete))
+    (:insert (if (eq :update (getf (getf prepared :conflict) :action))
+                 '(:insert :update) '(:insert)))
+    (:merge (remove-duplicates (mapcar (lambda (arm) (getf arm :action)) (getf prepared :arms))))))
+
 (defun dml-foreign-key-readers (table prepared)
   "Read both ends of each foreign key under one catalog lock. A concurrent
 drop may retire a constraint and its referenced table in a single commit."
   (with-write-lock
-    (let* ((type (getf prepared :dml-type))
-           (merge-actions (when (eq type :merge) (mapcar (lambda (arm) (getf arm :action)) (getf prepared :arms))))
-           (incoming (when (or (member type '(:update :delete))
-                               (intersection merge-actions '(:update :delete))
-                               (eq :update (getf (getf prepared :conflict) :action)))
+    (let* ((actions (dml-target-actions prepared))
+           (incoming (when (or (member :update actions) (member :delete actions))
                        (referencing-foreign-keys-locked table)))
-           (outgoing (when (case type
-                             (:delete nil)
-                             (:merge (intersection merge-actions '(:insert :update)))
-                             (otherwise t))
+           (outgoing (when (or (member :insert actions) (member :update actions))
                        (pg-class-foreign-keys table))))
       (flet ((retired ()
                ;; A stale plan can lose its referenced object before we
@@ -77,9 +80,10 @@ drop may retire a constraint and its referenced table in a single commit."
                 (mapcar (lambda (constraint)
                           (or (find-index-by-oid (pg-foreign-key-referenced-index-oid constraint))
                               (retired)))
-                        (append outgoing (mapcar #'cdr incoming))))))))
+                        (append outgoing (mapcar #'cdr incoming)))
+                actions)))))
 
-(defun register-dml-subquery-relations (prepared &optional xid)
+(defun register-dml-subquery-relations (prepared &optional (xid nil bind-p))
   ;; Admit the target write and every source read together. Registering the target
   ;; first can deadlock with an index builder waiting on that writer while blocking
   ;; a source reader. Admission excludes ordinary conflicting DDL. Concurrent
@@ -109,7 +113,7 @@ drop may retire a constraint and its referenced table in a single commit."
       (dolist (spec relations)
         (when (partition-scan-spec-p spec)
           (setf (getf spec :table) (bound-partition-table (getf spec :table))))))
-    (multiple-value-bind (counterparts indexes) (dml-foreign-key-readers table prepared)
+    (multiple-value-bind (counterparts indexes actions) (dml-foreign-key-readers table prepared)
       (register-relation-accesses
        (cons (table-admission-node table)
              (loop for target in targets collect (pg-class-relfilenode (partition-target-table target))))
@@ -136,7 +140,11 @@ drop may retire a constraint and its referenced table in a single commit."
         (unless (eq (getf prepared :columns) (pg-class-columns table))
           (ereport "0A000" "table definition changed during query planning"))
         (refresh-on-conflict-arbiters table (getf prepared :conflict))
-        (revalidate-subquery-relations relations)))
+        (revalidate-subquery-relations relations)
+        (unless bind-p
+          (dolist (kind actions)
+            (when (member kind '(:update :delete))
+              (check-publication-change table kind (visible-publications)))))))
     (when (and target-toast-nodes (< (buf-nblocks (second target-toast-nodes)) 2))
       (ereport "XX001" "TOAST index is missing"))
     (values table relfilenode xid relations

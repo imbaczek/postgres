@@ -235,3 +235,8 @@ forks. Both namespace entries retain their original publication checks."
           (maphash (lambda (name edit) (setf (gethash name view) (third edit))) edits)
           view)
         live)))
+
+(defun visible-publications ()
+  "Read publication membership including removals staged by DROP COLUMN."
+  (catalog-transaction-publications
+   (and *backend* (backend-catalog-transaction *backend*)) (current-database)))

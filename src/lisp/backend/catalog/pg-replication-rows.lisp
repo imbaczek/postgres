@@ -41,6 +41,34 @@ role gate. The native pin is not a physical slot."
                            (value :public-slot) (value :host) (value :port) (value :conninfo))))))
     +null+))
 
+(defun publication-member-rows (publication project &optional relation-id)
+  "Project a consistent table list for pg_get_publication_tables and its catalog views.
+The caller holds the writer lock. Bind explicit members to the original table
+even when staged DDL reuses a relation name."
+  (let ((members nil))
+    (flet ((include-table (table entry)
+             (when (and table (not (pg-class-view-definition table))
+                        (or (null relation-id) (eql relation-id (pg-class-oid table)))
+                        (or (null (getf entry :table-oid))
+                            (eql (getf entry :table-oid) (pg-class-oid table))))
+               (push (cons table entry) members))))
+      (if (pg-publication-all-tables-p publication)
+          (catalog-map-visible-relations
+           (lambda (name table) (declare (ignore name)) (include-table table nil))
+           (current-database) :table)
+          (dolist (entry (pg-publication-tables publication))
+            (include-table (lookup-table-by-name (getf entry :name)) entry))))
+    (loop for (table . entry) in (sort members #'< :key (lambda (pair) (pg-class-oid (car pair))))
+          collect (funcall project publication table entry))))
+
+(defun publication-table-record (publication table entry)
+  (let ((attnums (loop for column across (pg-class-columns table)
+                       unless (pg-column-dropped-p column) collect (pg-column-attnum column))))
+    (make-sql-record :fields +publication-table-result-fields+
+                     :values (vector (pg-publication-oid publication) (pg-class-oid table)
+                                     (if attnums (coerce attnums 'vector) +null+)
+                                     (sql-publication-filter-display entry table)))))
+
 (defun publication-table-result-rows (names &optional (relation-id nil relation-p))
   "Match the variadic SRF and C20's missing-publication-tolerant relation overload."
   (when (or (eq names +null+) (and relation-p (eq relation-id +null+)))
@@ -52,10 +80,7 @@ role gate. The native pin is not a physical slot."
   (unless (and (vectorp names) (not (stringp names)))
     (ereport "42804" "publication names must be a text array"))
   (with-write-lock
-    (let* ((database (current-database))
-           (publications (catalog-transaction-publications
-                          (and *backend* (backend-catalog-transaction *backend*)) database))
-           (rows nil))
+    (let ((publications (visible-publications)))
       (when (and relation-p (not (find-table-by-oid relation-id)))
         (return-from publication-table-result-rows nil))
       (when (find +null+ names :test #'eq)
@@ -64,30 +89,10 @@ role gate. The native pin is not a physical slot."
             for publication = (gethash name publications)
             do (unless (or publication relation-p)
                  (ereport "42704" "publication ~s does not exist" name))
-               (when publication
-                 (unless (pg-publication-oid publication)
-                   (error "Publication has no durable OID"))
-                 (dolist (table
-                          (sort (loop for table-name in
-                                                     (publication-selected-table-names publication database)
-                                      for table = (gethash table-name (database-tables database))
-                                      when (or (not relation-p) (= relation-id (pg-class-oid table)))
-                                        collect table)
-                                #'< :key #'pg-class-oid))
-                   (let ((entry (publication-table-entry publication (pg-class-name table))))
-                     (when (getf entry :filter)
-                       (ereport "0A000" "publication row-filter pg_node_tree output is not supported"))
-                     (push (make-sql-record
-                            :fields +publication-table-result-fields+
-                            :values (vector
-                                     (pg-publication-oid publication) (pg-class-oid table)
-                                     (let ((attnums (loop for column across (pg-class-columns table)
-                                                          unless (pg-column-dropped-p column)
-                                                            collect (pg-column-attnum column))))
-                                       (if attnums (coerce attnums 'vector) +null+))
-                                     +null+))
-                           rows)))))
-      (nreverse rows))))
+               (when (and publication (null (pg-publication-oid publication)))
+                 (error "Publication has no durable OID"))
+            when publication
+              nconc (publication-member-rows publication #'publication-table-record relation-id)))))
 
 (defun make-publication-table-result-iterator (names &optional (relation-id nil relation-p))
   (let ((rows (if relation-p (publication-table-result-rows names relation-id)
@@ -171,9 +176,7 @@ Capture policy and keep size once for every row in the snapshot."
     (let ((relation (sql-public-relation-by-oid oid (current-database))))
       (etypecase relation
         (pg-class
-         (let ((index (find-if (lambda (index)
-                                 (and (pg-index-primary-p index) (pg-index-valid-p index)))
-                               (table-indexes relation))))
+         (let ((index (table-primary-index relation)))
            (if index (pg-index-oid index) +null+)))
         (pg-sequence +null+)
         (pg-index
@@ -188,8 +191,7 @@ Capture policy and keep size once for every row in the snapshot."
   "Expose selected sequence objects; owned-column bootstrap is a separate extension."
   (with-write-lock
     (let* ((database (current-database))
-           (publications (catalog-transaction-publications
-                          (and *backend* (backend-catalog-transaction *backend*)) database))
+           (publications (visible-publications))
            (visible (catalog-visible-sequences database)))
       (loop for publication in
                             (sort (loop for pub being the hash-values of publications collect pub)
@@ -212,32 +214,34 @@ Capture policy and keep size once for every row in the snapshot."
              (not (null (member (code-char (aref row 3)) '(#\r #\S)))))
         +null+)))
 
+(defun sql-publication-table-rows ()
+  "Match system_views.sql's expansion of all and explicit publications."
+  (with-write-lock
+    (let ((publications (visible-publications)))
+      (flet ((project (publication table entry)
+               (let ((names (loop for column across (pg-class-columns table)
+                                  unless (pg-column-dropped-p column) collect (pg-column-name column))))
+                 (vector (pg-publication-name publication) "public" (pg-class-name table)
+                         (if names (make-catalog-array :name names) +null+)
+                         (sql-publication-filter-display entry table)))))
+        (loop for publication being the hash-values of publications
+              nconc (publication-member-rows publication #'project))))))
+
 (defun sql-publication-relation-rows ()
   "Expose explicit table membership. All-table publications have no member rows."
   (with-write-lock
-    (let* ((database (current-database))
-           (publications (catalog-transaction-publications
-                          (and *backend* (backend-catalog-transaction *backend*)) database)))
-      (loop for publication being the hash-values of publications
-            unless (pg-publication-all-tables-p publication)
-              append (loop for entry in (pg-publication-tables publication)
-                           for table = (lookup-table-by-name (getf entry :name))
-                           for oid = (getf entry :table-oid)
-                           when (and table (not (pg-class-view-definition table))
-                                     (or (null oid) (= oid (pg-class-oid table))))
-                             collect (vector (pg-publication-oid publication)
-                                             (pg-class-oid table) nil
-                                             (sql-publication-filter-display entry table)
-                                             +null+))))))
+    (let ((publications (visible-publications)))
+      (flet ((project (publication table entry)
+               (vector (pg-publication-oid publication) (pg-class-oid table) nil
+                       (sql-publication-filter-display entry table) +null+)))
+        (loop for publication being the hash-values of publications
+              unless (pg-publication-all-tables-p publication)
+                nconc (publication-member-rows publication #'project))))))
 
 (defun sql-publication-rows ()
   "Snapshot the publication catalog in C column order."
   (with-write-lock
-    (let* ((database (current-database))
-           (publications (loop for pub being the hash-values of
-                                                             (catalog-transaction-publications
-                                                              (and *backend* (backend-catalog-transaction *backend*)) database)
-                               collect pub)))
+    (let ((publications (loop for pub being the hash-values of (visible-publications) collect pub)))
       (loop for publication in (sort publications #'string< :key #'pg-publication-name)
             for actions = (pg-publication-publish-actions publication)
             collect (vector

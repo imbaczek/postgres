@@ -16,8 +16,7 @@
         for filter = (getf entry :filter)
           thereis
           (when filter
-            (let ((expression (analyze-expr filter base))
-                  (new-columns (pg-class-columns replacement)))
+            (let ((new-columns (pg-class-columns replacement)))
               (loop for old across (pg-class-columns base)
                     for slot from 0
                     for new = (and (< slot (length new-columns)) (aref new-columns slot))
@@ -27,7 +26,7 @@
                                (not (string= (pg-column-name old) (pg-column-name new)))
                                (not (eq (pg-column-type old) (pg-column-type new)))
                                (not (eql (pg-column-typmod old) (pg-column-typmod new))))
-                           (stored-expression-references-attnum-p expression (pg-column-attnum old))))))))
+                           (stored-expression-references-attnum-p filter (pg-column-attnum old))))))))
 
 (defun validate-catalog-table-dependencies (database publications entry name)
   "Recheck dependencies whose DDL can commit independently of relation admission."

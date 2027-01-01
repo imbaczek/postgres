@@ -7,6 +7,7 @@ import dml_arbiters
 import dml_copy
 import dml_foreign_keys
 import information_schema
+import publication_filters
 from dml_resources import check as check_resources
 from dml_concurrency import check as check_concurrency
 from subqueries_concurrency import control
@@ -245,6 +246,8 @@ def check(reference, native, base, socket):
                 print(f"dml: {index}: PASS", flush=True)
         assert not failures, failures
         dml_arbiters.check(peers)
+        # FOR ALL TABLES requires ordinary tables. COPY adds a partition tree.
+        publication_filters.check(peers)
         dml_copy.check(peers)
         dml_foreign_keys.check(peers)
         information_schema.check(peers)
@@ -268,6 +271,7 @@ def check_restart(reference, native, base, socket):
         dml_foreign_keys.check_restart(peers)
         information_schema.check_restart(peers)
         database_ddl.check_restart(peers, (reference, native))
+        publication_filters.check_restart(peers)
         for sql in ("SELECT id,label,v FROM dml_target ORDER BY id",
                     "SELECT * FROM dml_nullable", "SELECT * FROM dml_self ORDER BY id",
                     "SELECT count(*),sum(id) FROM dml_generated",

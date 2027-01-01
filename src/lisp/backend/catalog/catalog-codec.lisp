@@ -311,7 +311,7 @@ Typed leaves use the same encoding as catalog persistence."
   (:oid pg-publication-oid :oid :decode #'catalog-decode-publication-oid)
   (:name pg-publication-name :name)
   (:all-tables pg-publication-all-tables-p :all-tables-p)
-  (:tables pg-publication-tables :tables :snapshot-copy #'copy-tree)
+  (:tables pg-publication-tables :tables :snapshot-copy #'copy-tree :optional-codec catalog-expression)
   (:sequences pg-publication-sequences :sequences :snapshot-copy #'copy-list)
   (:generation pg-publication-generation :generation)
   (:publish-actions pg-publication-publish-actions :publish-actions

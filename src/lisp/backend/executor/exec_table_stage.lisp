@@ -108,14 +108,14 @@
         (values replacement (and required-p attnum))))))
 
 (defun reject-drop-column-publication-dependency (transaction table column cascade-p)
-  "Reject referenced publication filters until they can join catalog staging."
+  "Stage dependent publication removals for CASCADE, or reject RESTRICT."
   (let ((database (catalog-transaction-database transaction)))
     (loop for publication being the hash-values of (catalog-transaction-publications transaction database)
           do (dolist (entry (pg-publication-tables publication))
                (let ((filter (getf entry :filter)))
                  (when (and filter (equal (getf entry :name) (pg-class-name table))
                             (stored-expression-references-attnum-p
-                             (analyze-expr filter table) (pg-column-attnum column)))
+                             filter (pg-column-attnum column)))
                    (if cascade-p
                        (catalog-transaction-remove-publication-member
                         transaction publication (pg-class-name table))

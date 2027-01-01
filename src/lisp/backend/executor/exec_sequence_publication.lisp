@@ -152,20 +152,36 @@
                      (logical-catalog-event-for-ast ast))))
     (send-command-complete stream "DROP SEQUENCE")))
 
+(defun analyze-publication-filter (raw table)
+  "Bind publicationcmds.c's simple immutable predicates at DDL time.
+An index can track dependencies on stored routines. A publication cannot
+run one on behalf of a replication client, even if marked immutable."
+  (let* ((*persistent-expression-context* :untracked)
+         (*select-set-functions-allowed-p* nil)
+         (context "PUBLICATION WHERE")
+         (filter (coerce-boolean-expression (analyze-stored-expression raw context table) context)))
+    (when (catalog-expression-uses-routine-p filter)
+      (ereport "0A000" "invalid publication WHERE expression"))
+    (handler-case (validate-index-expression filter context (constantly nil))
+      (pg-error (e)
+        (if (equal "42P17" (pg-error-sqlstate e))
+            (ereport "0A000" "invalid publication WHERE expression")
+            (error e))))))
+
 (defun validate-publication-table-entry (entry db)
+  "Resolve a new member once. ALTER on other members preserves the bound filter."
   (let* ((name (getf entry :name))
          (table (gethash name (database-tables db)))
+         (oid (getf entry :table-oid))
          (filter (getf entry :filter)))
-    (unless table
+    (unless (and table (or (null oid) (eql oid (pg-class-oid table))))
       (ereport "42P01" "publication table \"~a\" does not exist" name))
     (when (pg-class-view-definition table)
       (ereport "22023" "cannot add view \"~a\" to a publication" name))
     (require-ordinary-table table "logical publication")
-    (setf (getf entry :table-oid) (pg-class-oid table))
-    (when filter
-      (unless (eq (expr-type (analyze-expr filter table)) :bool)
-        (ereport "42804" "publication row filter must return boolean")))
-    entry))
+    (if oid entry
+        (list :name name :table-oid (pg-class-oid table)
+              :filter (and filter (analyze-publication-filter filter table))))))
 
 (defun validate-publication-definition (publication db)
   (unless (every (lambda (action) (member action '(:insert :update :delete :truncate)))
@@ -178,8 +194,9 @@
         (when (/= (length names)
                   (length (remove-duplicates names :test #'string=)))
           (ereport "42710" "publication lists a table more than once"))
-        (dolist (entry (pg-publication-tables publication))
-          (validate-publication-table-entry entry db))))
+        (setf (pg-publication-tables publication)
+              (loop for entry in (pg-publication-tables publication)
+                    collect (validate-publication-table-entry entry db)))))
   (unless (eq (pg-publication-sequences publication) :all)
     (when (/= (length (pg-publication-sequences publication))
               (length (remove-duplicates

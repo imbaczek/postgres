@@ -20,7 +20,7 @@
 (defun sql-publication-filter-display (entry table)
   (let ((filter (getf entry :filter)))
     (if filter
-        (catalog-canonical-expression-sql (analyze-expr filter table) table)
+        (catalog-display-expression-sql filter table nil)
         +null+)))
 
 (defun sql-index-predicate-display (index &optional table)
@@ -57,14 +57,11 @@ Ordinary indexes have no predicate and need no table lookup."
                                                              :key (lambda (index) (sql-index-predicate-display index table)))))
            (when (and index (pg-index-predicate index))
              (catalog-display-expression-sql (pg-index-predicate index) table pretty))))
-        ((let* ((database (current-database))
-                (publications (catalog-transaction-publications
-                               (and *backend* (backend-catalog-transaction *backend*)) database)))
-           (loop for publication being the hash-values of publications
-                 for entry = (publication-table-entry publication (pg-class-name table))
-                   thereis (and (getf entry :filter)
-                                (equal expression (sql-publication-filter-display entry table)))))
-         expression)
+        ((loop for publication being the hash-values of (visible-publications)
+               for entry = (publication-table-entry publication (pg-class-name table))
+                 thereis (and (getf entry :filter)
+                              (equal expression (sql-publication-filter-display entry table))
+                              (catalog-display-expression-sql (getf entry :filter) table pretty))))
         (t (ereport "0A000" "pg_get_expr only supports stored defaults, index predicates, publication filters and partition bounds"))))))
 
 (defun sql-attribute-row (oid name type number typmod notnull &optional storage dropped-p missing-p has-default-p

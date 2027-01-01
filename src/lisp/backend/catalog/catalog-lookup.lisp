@@ -85,6 +85,11 @@ accepts tables. NAME is already parsed, including any quoted dots."
               when (and idx (or (null predicate) (funcall predicate idx)))
                 collect idx))))
 
+(defun table-primary-index (table &optional (indexes (table-indexes table)))
+  "The default replica identity uses a valid primary key. The private
+logical stream can separately elect a different unambiguous unique key."
+  (find-if (lambda (index) (and (pg-index-primary-p index) (pg-index-valid-p index))) indexes))
+
 (defun ready-unique-indexes (class)
   (table-indexes class nil (lambda (index)
                              (and (pg-index-ready-p index) (pg-index-unique-p index)))))

@@ -463,6 +463,10 @@ and per-shard rows append these fields to different identifying columns."
    (make-sql-system-relation-descriptor 12072 "pg_views" #\v 'sql-view-rows
                                         '(("schemaname" :name nil 1) ("viewname" :name nil 2)
                                           ("viewowner" :name nil 3) ("definition" :text nil 4)))
+   (make-sql-system-relation-descriptor 12068 "pg_publication_tables" #\v 'sql-publication-table-rows
+                                        '(("pubname" :name nil 1) ("schemaname" :name nil 2)
+                                          ("tablename" :name nil 3) ("attnames" :name-array nil 4)
+                                          ("rowfilter" :text nil 5)))
    (make-sql-system-relation-descriptor 12073 "pg_publication_sequences" #\v
                                         'sql-publication-sequence-rows
                                         '(("pubname" :name nil 1) ("schemaname" :name nil 2)
