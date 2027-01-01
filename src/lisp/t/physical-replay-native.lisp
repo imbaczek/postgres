@@ -58,6 +58,59 @@
             (when (and (eq point :after-redo) saw-pages)
               (sb-posix:kill (sb-posix:getpid) sb-posix:sigkill))))))
 
+(defun physical-test-crash-at-recovery-boundary (cut expected)
+  "Check durable receipt before redo, then die at CUT on the last terminal.
+Re-read both controls rather than trusting their in-memory frontiers."
+  (let* ((store *physical-receive-store*)
+         (target (physical-store-flushed-lsn store))
+         (before nil))
+    (assert (< *last-replay-lsn* target))
+    (labels ((check-receipt ()
+               (let ((probe (copy-physical-store store)))
+                 (physical-store-load-control probe)
+                 (assert (= target (physical-store-flushed-lsn probe)))
+                 (assert (= (physical-store-flushed-digest probe)
+                            (physical-store-flushed-digest store)))))
+             (cut-here ()
+               (assert before)
+               (check-receipt)
+               (let* ((control (physical-recovery-read-control *pgdata*))
+                      (applied (getf control :applied)))
+                 (assert (= applied *last-replay-lsn*
+                            (if (eq cut :after-redo) before target)))
+                 (assert (= (getf control :applied-timeline (getf control :timeline))
+                            (physical-recovery-replay-timeline))))
+               (sb-posix:kill (sb-posix:getpid) sb-posix:sigkill)))
+      (setf *physical-replay-test-hook*
+            (lambda (point record)
+              (when (= (wal-record-end record) target)
+                (when (eq point :before-record)
+                  (let ((type (wal-record-type record)))
+                    (assert (ecase expected
+                              (:commit (= type +wal-record-commit+))
+                              (:catalog (wal-catalog-terminal-type-p type))
+                              (:reset (= type +wal-record-clog-reset+)))))
+                  (check-receipt)
+                  (setf before *last-replay-lsn*)
+                  (assert (< before target)))
+                (when (eq point cut) (cut-here))))
+            *physical-restartpoint-test-hook*
+            (lambda (point)
+              (when (eq point cut) (cut-here)))))))
+
+(defun physical-test-complete-xid-epoch ()
+  "Reserve the end of the first epoch without generating four billion transactions.
+The disposable source is idle. Use normal WAL reservation, freeze and reset."
+  (with-wal-critical
+    (wal-settle-page-publications-under-lock)
+    (sb-thread:with-mutex (*xid-lock*)
+      (assert (and (null *active-xids*) (< *next-xid* +xid-cycle+)))
+      (setf *next-xid* (1- +xid-cycle+))
+      (xid-reserve-wal-batch-under-lock)
+      (setf *next-xid* *xid-batch-end*)))
+  (complete-xid-wraparound)
+  (assert (= *next-xid* *xid-wrap-completed-through* (+ +xid-cycle+ +first-normal-xid+))))
+
 (defun physical-test-error-after-redo ()
   (let ((saw-pages nil))
     (setf *physical-replay-test-hook*

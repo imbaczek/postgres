@@ -743,7 +743,7 @@ A durable but unfinished batch never contributes to either position."
                (setf resource-record record))
              (when (and terminal-p (not *wal-recovery-group-active*))
                (when (= (wal-record-type record) +wal-record-clog-reset+)
-                 (let ((boundary (wal-read-u64-payload (wal-record-payload record))))
+                 (let ((boundary (wal-clog-reset-boundary record)))
                    (setf reset-boundary (max boundary (or reset-boundary 0)))))
                (setf fpw-state (wal-fpw-state-next
                                 fpw-state record *wal-insert-timeline* incarnation)

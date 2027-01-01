@@ -121,11 +121,11 @@
              (*wal-logical-policy* nil) (*logical-capture-force* nil)
              (*wal-logical-info* nil) (*wal-logical-info-disable-pending* nil)
              (*wal-logical-info-activations* (make-hash-table :test #'eq))
+             (boundary (+ +xid-cycle+ +first-normal-xid+))
              (record (make-wal-record :version +wal-version+ :type +wal-record-clog-reset+
-                                      :xid 3 :start 216 :end 256
+                                      :xid boundary :start 216 :end 256
                                       :payload (make-array 8 :element-type '(unsigned-byte 8)
                                                              :initial-element 0)))
-             (boundary (+ +xid-cycle+ +first-normal-xid+))
              (names '(wal-scan wal-replay-record clog-fsync))
              (originals (mapcar #'symbol-function names))
              (syncs 0))
@@ -154,3 +154,29 @@
                                  (wal-fpw-state-end *wal-fpw-state*))))))
           (loop for name in names for original in originals
                 do (setf (symbol-function name) original))))))
+
+(cl-spec:defproperty reset-preserves-the-first-xid-of-the-next-epoch
+    ((epoch (range integer 1 4294967295)))
+  (:about physical-replay-observed-next-xid)
+  (:trials (:normal 64))
+  (let* ((next (+ (* epoch +xid-cycle+) +first-normal-xid+))
+         (payload (make-array 8 :element-type '(unsigned-byte 8)))
+         (record (make-wal-record :type +wal-record-clog-reset+ :xid next :start 64 :end 104
+                                  :payload payload))
+         (reservation (list :version 1 :through 64 :bound (1- next) :complete t)))
+    (wal-set-u64 payload 0 next)
+    (let ((observed (physical-replay-observed-next-xid record next)))
+      (and (= observed next)
+           (= (1- next) (getf (physical-source-reservation-next reservation record observed) :bound))
+           (= (1+ next) (physical-replay-observed-next-xid record (1+ next)))))))
+
+(rove:deftest clog-reset-header-repeats-the-unallocated-boundary
+    (unit-check-property 'reset-preserves-the-first-xid-of-the-next-epoch)
+  (let* ((payload (make-array 8 :element-type '(unsigned-byte 8)))
+         (next (+ +xid-cycle+ +first-normal-xid+))
+         (record (make-wal-record :type +wal-record-clog-reset+ :xid next :payload payload)))
+    (wal-set-u64 payload 0 (1+ next))
+    (rove:ok (rove:signals (wal-decode-batch-terminal record t t nil nil nil nil) 'error))
+    (rove:ok (rove:signals (physical-replay-observed-next-xid record 3) 'error))
+    (wal-set-u64 payload 0 next)
+    (rove:ok (= next (wal-decode-batch-terminal record t t nil nil nil nil)))))

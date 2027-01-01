@@ -31,7 +31,7 @@
            #:+wal-record-checkpoint+ #:+wal-record-maintenance+
            #:wal-running-xacts-record-info #:wal-parameter-change-record-info #:wal-full-page-writes-change-record-info
            #:wal-logical-decoding-status-record-info #:wal-xid-reservation-record-bound #:wal-decode-commit-timestamp
-           #:wal-decode-catalog-commit-payload #:wal-decode-catalog-transaction-commit #:wal-normal-transaction-xid-p #:wal-transaction-terminal-type-p #:wal-read-u64-payload #:wal-checkpoint-record-snapshot #:wal-decode-catalog-chunk-payload
+           #:wal-decode-catalog-commit-payload #:wal-decode-catalog-transaction-commit #:wal-normal-transaction-xid-p #:wal-transaction-terminal-type-p #:wal-clog-reset-boundary #:wal-checkpoint-record-snapshot #:wal-decode-catalog-chunk-payload
            #:wal-check-batch-page-record #:wal-check-batch-logical-changes #:wal-check-batch-logical-catalog-event #:wal-u32)
   (:intern
    #:%make-wal-page-publication #:*backend* #:*sql-array-output-max-bytes* #:*wal-durable-lsn* #:*wal-end-lsn*
@@ -105,7 +105,7 @@
    #:wal-page-publication-state #:wal-page-publication-terminal-end #:wal-page-publication-timeline
    #:wal-page-publication-xid #:wal-parameter-change-record-info #:wal-pending-page-contributors
    #:wal-pending-page-reference #:wal-prepare-page-publication-under-lock #:wal-primary-apply-page-spool
-   #:wal-publish-page-publication-under-lock #:wal-read-u64-payload #:wal-record-end #:wal-record-payload
+   #:wal-publish-page-publication-under-lock #:wal-clog-reset-boundary #:wal-record-end #:wal-record-payload
    #:wal-record-start #:wal-record-type #:wal-record-xid #:wal-require-no-pending-page-publication
    #:wal-resource-fact-valid-p #:wal-running-xacts-record-info #:wal-settle-page-publications-under-lock
    #:wal-slot-record-xid-commit-under-wal-lock #:wal-test-pause #:wal-xid-reservation-record-bound
@@ -167,7 +167,7 @@
                 #:+wal-record-checkpoint+ #:+wal-record-maintenance+
                 #:wal-running-xacts-record-info #:wal-parameter-change-record-info #:wal-full-page-writes-change-record-info
                 #:wal-logical-decoding-status-record-info #:wal-xid-reservation-record-bound #:wal-decode-commit-timestamp
-                #:wal-decode-catalog-commit-payload #:wal-decode-catalog-transaction-commit #:wal-normal-transaction-xid-p #:wal-read-u64-payload #:wal-checkpoint-record-snapshot #:wal-decode-catalog-chunk-payload
+                #:wal-decode-catalog-commit-payload #:wal-decode-catalog-transaction-commit #:wal-normal-transaction-xid-p #:wal-clog-reset-boundary #:wal-checkpoint-record-snapshot #:wal-decode-catalog-chunk-payload
                 #:wal-check-batch-page-record #:wal-check-batch-logical-changes #:wal-check-batch-logical-catalog-event #:wal-u32)
   (:export #:wal-decode-batch-terminal #:wal-decode-next-catalog-chunk
            #:wal-check-batch-logical-terminal #:wal-validate-empty-metadata-terminal))
@@ -241,7 +241,7 @@
                 #:timeline-check-resource-origin  #:wal-checkpoint-record-snapshot
                 #:wal-copy-control-resource-fields
                 #:wal-fpw-state-from-checkpoint #:wal-logical-status-from-checkpoint #:wal-map-page-contributor-xids
-                #:wal-parameter-change-record-info #:wal-read-u64-payload #:wal-record-end #:wal-record-payload
+                #:wal-parameter-change-record-info #:wal-clog-reset-boundary #:wal-record-end
                 #:wal-record-start #:wal-record-type #:wal-record-xid #:wal-resource-fact-valid-p
                 #:wal-running-xacts-record-info #:wal-xid-reservation-record-bound
                 #:wal-xid-reservation-valid-bound-p)

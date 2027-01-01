@@ -182,7 +182,13 @@ the transaction (see SnapBuildCommitTxn and CreateInitDecodingContext)."
                (wal-test-pause :after-btree-split-page-write))))
   (values))
 
-(defun wal-read-u64-payload (payload)
-  (unless (= (length payload) 8)
-    (error "WAL XID reset record has an invalid length"))
-  (wal-u64 payload 0))
+(defun wal-clog-reset-boundary (record)
+  "A CLOG reset carries the first unused FullXID in both header and payload.
+Check their agreement before allowing this record to justify a short pg_xact."
+  (let ((payload (wal-record-payload record))
+        (boundary (wal-record-xid record)))
+    (unless (and (= (length payload) 8)
+                 (wal-normal-transaction-xid-p boundary)
+                 (= boundary (wal-u64 payload 0)))
+      (error "invalid WAL CLOG reset boundary"))
+    boundary))

@@ -605,7 +605,7 @@
       (let ((payload (make-array 8 :element-type '(unsigned-byte 8))))
         (pg::wal-set-u64 payload 0 (+ cycle 3))
         (setf (pg::wal-record-type record) pg::+wal-record-clog-reset+
-              (pg::wal-record-xid record) 0
+              (pg::wal-record-xid record) (+ cycle 3)
               (pg::wal-record-payload record) payload)
         ;; A reset boundary is already NEXT, not an allocated transaction.
         (ok (= (+ cycle 3) (pg::physical-replay-observed-next-xid record 3))))

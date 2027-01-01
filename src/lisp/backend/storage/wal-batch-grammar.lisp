@@ -126,7 +126,7 @@ CLEAN-P must certify that only a valid batch marker precedes the terminal."
          (check-logical :other)
          (cond
            ((wal-empty-metadata-terminal-type-p type) (wal-validate-empty-metadata-terminal record clean))
-           ((= type +wal-record-clog-reset+) (wal-read-u64-payload payload))
+           ((= type +wal-record-clog-reset+) (wal-clog-reset-boundary record))
            ((= type +wal-record-checkpoint+) (wal-checkpoint-record-snapshot record))
            ((= type +wal-record-maintenance+)
             (unless (zerop (wal-record-xid record))

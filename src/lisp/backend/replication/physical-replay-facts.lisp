@@ -75,6 +75,9 @@ until a status record or checkpoint establishes it."
 
 (defun physical-replay-observed-next-xid (record next-xid)
   "Maintain read visibility, not a promotion-safe source allocation reservation."
+  ;; The reset header repeats NEXT. It does not allocate that XID.
+  (when (= (wal-record-type record) +wal-record-clog-reset+)
+    (return-from physical-replay-observed-next-xid (max next-xid (wal-clog-reset-boundary record))))
   (flet ((observe (xid)
            (when (>= xid +first-normal-xid+)
              (setf next-xid (max next-xid (advance-full-xid xid))))))
@@ -87,9 +90,7 @@ until a status record or checkpoint establishes it."
          (when snapshot
            (setf next-xid (max next-xid (getf snapshot :next-xid))))))
       ((wal-page-contributor-record-p record)
-       (wal-map-page-contributor-xids record #'observe))
-      ((= (wal-record-type record) +wal-record-clog-reset+)
-       (setf next-xid (max next-xid (wal-read-u64-payload (wal-record-payload record))))))
+       (wal-map-page-contributor-xids record #'observe)))
     next-xid))
 
 (defun physical-source-reservation-valid-p (state)
