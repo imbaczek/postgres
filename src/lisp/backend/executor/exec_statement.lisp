@@ -42,6 +42,7 @@
     (when (backend-maintenance-only-p *backend*)
       (check-restricted-sql-statements (list ast)))
     (when (and (backend-savepoints *backend*)
+               (not (database-ddl-p ast))
                (not (staged-constraint-change-p ast :savepoint-p t))
                (not (and (eq type :alter-table) (eq (getf ast :action) :owner)))
                (not (partition-catalog-ddl-p ast))
@@ -81,6 +82,7 @@
                     (member (getf statement :type)
                             '(:select :insert :update :delete :merge :copy-from :copy-to
                               :truncate :explain :set :set-constraints :reset :show :do :call
+                              :create-database :drop-database
                               :begin :commit :rollback :savepoint :release-savepoint
                               :rollback-to-savepoint :set-transaction-snapshot :vacuum :checkpoint
                               :declare-cursor :fetch-cursor :move-cursor :close-cursor :deallocate))))
@@ -130,7 +132,11 @@ Only start a fresh block for a supported batch or after a transaction command."
   (check-restricted-sql-statements statements)
   (when (rest statements)
     (let ((concurrent (find-if #'concurrent-index-ddl-p statements)))
-      (when concurrent (check-concurrent-index-transaction concurrent t))))
+      (when concurrent (check-concurrent-index-transaction concurrent t)))
+    ;; Never autocommit a prefix if this batch cannot use an implicit block.
+    (let ((database (find-if #'database-ddl-p statements)))
+      (when (and database (not (or pipelined-p (implicit-query-block-statements-p statements))))
+        (check-database-ddl-admission database t))))
   (if (or pipelined-p (implicit-query-block-statements-p statements))
       (let ((*deferred-command-completes* nil)
             (complete-p nil))

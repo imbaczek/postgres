@@ -332,5 +332,7 @@ or an omitted column's default, even for an ordinary target."
             (remove-if-not #'sql-subplan-depths assignments))))
   (prepare-joined-dml-qualifications prepared))
 
-(defun prepare-dml-subqueries (ast)
-  (plan-dml-subqueries (analyze-dml-subqueries ast)))
+(defun prepare-dml-subqueries (ast &key defer-inference-p)
+  "Validate DML through a single path. Parse can describe RETURNING before
+Bind has parameter values for ON CONFLICT index inference."
+  (plan-dml-subqueries (analyze-dml-subqueries ast :defer-inference-p defer-inference-p)))

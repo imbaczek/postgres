@@ -2,6 +2,7 @@
 import sys
 from pathlib import Path
 from subqueries import QueryConnection
+import database_ddl
 import dml_arbiters
 import dml_copy
 import dml_foreign_keys
@@ -247,6 +248,7 @@ def check(reference, native, base, socket):
         dml_copy.check(peers)
         dml_foreign_keys.check(peers)
         information_schema.check(peers)
+        database_ddl.check(peers, (reference, native))
         print(f"dml: {len(CASES)} C differential cases PASS", flush=True)
     finally:
         for peer in peers:
@@ -265,6 +267,7 @@ def check_restart(reference, native, base, socket):
         dml_copy.check_restart(peers)
         dml_foreign_keys.check_restart(peers)
         information_schema.check_restart(peers)
+        database_ddl.check_restart(peers, (reference, native))
         for sql in ("SELECT id,label,v FROM dml_target ORDER BY id",
                     "SELECT * FROM dml_nullable", "SELECT * FROM dml_self ORDER BY id",
                     "SELECT count(*),sum(id) FROM dml_generated",

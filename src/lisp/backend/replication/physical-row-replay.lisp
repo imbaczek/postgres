@@ -151,6 +151,40 @@ so even a VM-first visit can cache the required main file check."
     (funcall *physical-replay-test-hook* :after-progress record))
   (physical-recovery-note-resource-limits))
 
+(defun physical-deferred-catalog-fence ()
+  "Keep a DROP closed to startup while other snapshots still defer replay.
+The fence is transient. Promotion, a new branch or replay progress invalidates it."
+  (let ((fence (getf *physical-recovery-state* :deferred-catalog)))
+    (when (and fence *physical-receive-store*
+               (physical-recovery-policy-fence-current-p
+                fence *physical-receive-store* (getf *physical-recovery-state* :timeline-policy)))
+      fence)))
+
+(defun physical-row-replay-probe-catalog-p (record)
+  "Inspect the first deferred catalog only once. The initdb databases cannot be dropped."
+  (and (or (wal-record-catalog-outcome-p record)
+           (= (wal-record-type record) +wal-record-catalog-chunk+))
+       *catalog* (> (hash-table-count (catalog-databases *catalog*)) 3)
+       (not (physical-deferred-catalog-fence))))
+
+(defun physical-row-replay-check-database-conflict (record)
+  "Inspect a standalone catalog commit before deferring to a reader.
+DROP DATABASE cannot be transactional. Decode the staged WAL batch, including
+any catalog chunks, without installing pages, changing the catalog or advancing
+replay. Backend cleanup runs only when admission reopens. The next replay
+attempt must still acquire quiescence and check every remaining snapshot."
+  (wal-note-recovery-batch-record record)
+  (let* ((payload (wal-recovery-decode-terminal record))
+         (bytes (nth-value 1 (wal-decode-catalog-payload payload :borrow-image-p t)))
+         (image (physical-history-read-catalog bytes)))
+    (unless (equal (getf image :cluster-identity) (catalog-cluster-identity *catalog*))
+      (error "deferred catalog has a foreign identity"))
+    (let ((removed (when (< (length (getf image :databases)) (hash-table-count (catalog-databases *catalog*)))
+                     (physical-disconnect-dropped-databases *catalog* (catalog-from-sexp image)))))
+      (setf (getf *physical-recovery-state* :deferred-catalog)
+            (physical-recovery-policy-fence *physical-receive-store* :dropped-database removed))))
+  :deferred)
+
 (defun physical-row-replay-prefix (horizon &optional covered)
   ;; Publish each safe terminal in order, and defer at the first unsafe batch.
   ;; Coverage checks do not replace provenance, storage or quiescence barriers.
@@ -179,7 +213,8 @@ so even a VM-first visit can cache the required main file check."
           (declare (ignore raw))
           (when *physical-resource-pause*
             (return-from physical-row-replay-prefix :resource-paused))
-          (unless (physical-row-replay-allowed-p record horizon)
+          (unless (or (physical-row-replay-allowed-p record horizon)
+                      (physical-row-replay-probe-catalog-p record))
             (return-from physical-row-replay-prefix :deferred))
           (when (wal-compact-page-record-p record)
             (setf *wal-recovery-page-anchor-reader* (funcall anchor-scope record (physical-recovery-replay-timeline))))
@@ -188,6 +223,11 @@ so even a VM-first visit can cache the required main file check."
           (multiple-value-setq (next-xid reservation source-xids)
             (physical-replay-observe-source-record
              record next-xid reservation source-xids fpw-fact logical-fact))
+          ;; Chunks can enter the private spool. No catalog terminal may
+          ;; enter the row apply path, even if it freed the last reader.
+          (when (wal-record-catalog-outcome-p record)
+            (return-from physical-row-replay-prefix
+              (physical-row-replay-check-database-conflict record)))
           (if (wal-terminal-record-type-p (wal-record-type record))
               (sb-thread:with-mutex (*wal-lock*)
                 (physical-row-replay-check-covered-commit record covered)

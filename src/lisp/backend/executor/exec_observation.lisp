@@ -25,7 +25,7 @@
       (sb-thread:with-mutex (*live-operation-lock*)
         (setf (backend-activity-queryid *backend*) queryid)))
     (when store
-      (let* ((database (get-database (backend-database *backend*)))
+      (let* ((database (current-database))
              (user (backend-startup-user *backend*))
              (role (and user (authentication-committed-role user)))
              (userid (cond (role (pg-role-oid role))

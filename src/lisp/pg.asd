@@ -564,6 +564,7 @@
                    (:file "exec_drop")
                    (:file "exec_partition_ddl")
                    (:file "exec_create")
+                   (:file "exec_database")
                    (:file "exec_dispatch")
                    (:file "exec_logical_apply")))
      (:module "portals"

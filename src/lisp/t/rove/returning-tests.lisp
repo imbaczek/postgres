@@ -91,7 +91,7 @@
                                  (length rows)))
                         (when after-finish (funcall after-finish))))))
               (setf (symbol-function 'prepare-dml-subqueries)
-                    (lambda (ast) (declare (ignore ast)) prepared)
+                    (lambda (ast &key defer-inference-p) (declare (ignore ast defer-inference-p)) prepared)
                     (symbol-function 'register-dml-subquery-relations)
                     (lambda (value &optional xid)
                       (declare (ignore xid))

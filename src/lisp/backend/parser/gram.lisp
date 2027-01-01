@@ -111,6 +111,16 @@ A borrowed vector has only NIL slots after the EOF token."
       (token-value (pnext p))
       (syntax-error p "expected identifier")))
 
+(defun parse-col-id (p)
+  "Parse gram.y's ColId where unquoted reserved words must not name objects.
+PIDENT alone also consumes these words in more permissive grammar positions."
+  (when (and (eq (pkind p) :ident) (zerop (length (pval p))))
+    (syntax-error p "zero-length delimited identifier"))
+  (when (and (eq (pkind p) :ident) (not (token-quoted-p (pcur p)))
+             (member (gethash (pval p) +sql-keywords-needing-identifier-quotes+) '(:reserved :type-function)))
+    (syntax-error p))
+  (sql-name-input (pident p)))
+
 (defun parse-integer-literal (p)
   (when (eq (pkind p) :numeric) (ereport "0A000" "decimal numeric literals are not supported"))
   (if (eq (pkind p) :integer)

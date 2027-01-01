@@ -153,22 +153,33 @@ character stream and UTF-8 encoder on each DDL and statistics publication."
                        (pgdata-path "global/") bytes :mode #o600
                        :rename-function (or *catalog-rename-function* #'sb-posix:rename)))
 
-(declaim (inline map-catalog-relfilenodes))
+(declaim (inline map-database-relfilenodes map-catalog-relfilenodes))
+
+(defun map-database-relfilenodes (function database)
+  "Visit the physical heap, index and table-owned TOAST nodes of DATABASE.
+Views and partitioned parents have no files. The caller holds a stable image."
+  (loop for table being the hash-values of (database-tables database)
+        for node = (pg-class-relfilenode table)
+        for toast = (pg-class-toast table)
+        when node do (funcall function node)
+          when toast do (funcall function (pg-toast-relfilenode toast))
+                        (funcall function (pg-toast-index-relfilenode toast)))
+  (loop for index being the hash-values of (database-indexes database)
+        for node = (pg-index-relfilenode index)
+        when node do (funcall function node))
+  (values))
 
 (defun map-catalog-relfilenodes (function catalog)
-  "Visit heap, index and table-owned TOAST files of a stable catalog snapshot.
-Logical parents and views have no storage. Visits may include duplicates."
+  "Visit all storage nodes of a stable catalog snapshot, including duplicates."
   (loop for database being the hash-values of (catalog-databases catalog)
-        do (loop for table being the hash-values of (database-tables database)
-                 for node = (pg-class-relfilenode table)
-                 for toast = (pg-class-toast table)
-                 when node do (funcall function node)
-                   when toast do (funcall function (pg-toast-relfilenode toast))
-                                 (funcall function (pg-toast-index-relfilenode toast)))
-           (loop for index being the hash-values of (database-indexes database)
-                 for node = (pg-index-relfilenode index)
-                 when node do (funcall function node)))
+        do (map-database-relfilenodes function database))
   (values))
+
+(defun database-storage-nodes (database)
+  "Collect distinct physical nodes for database sizing and deferred removal."
+  (let ((nodes (make-hash-table :test #'eql)))
+    (map-database-relfilenodes (lambda (node) (setf (gethash node nodes) t)) database)
+    (loop for node being the hash-keys of nodes collect node)))
 
 (defun catalog-relfilenode-capacity (catalog)
   "A table can own a main file and a TOAST heap and index."
@@ -442,14 +453,16 @@ longer contain transaction-status references."
      boundary :fsync-function fsync-function
      :after-page-function after-page-function)))
 
-(defun get-database (name)
-  (or (gethash name (catalog-databases *catalog*))
-      (let ((db (make-database :name name :oid (allocate-oid))))
-        (setf (gethash name (catalog-databases *catalog*)) db)
-        db)))
+(defun get-database (name &optional admitted-oid)
+  "Look up a database without creating it. A standby can replay a drop and
+a name reuse between requests. Never attach a session to the replacement."
+  (let ((database (gethash name (catalog-databases *catalog*))))
+    (when (and admitted-oid (not (and database (eql admitted-oid (database-oid database)))))
+      (ereport-fatal "57P04" "database ~s has been dropped" name))
+    (or database (ereport "3D000" "database ~s does not exist" name))))
 
-(defun current-database ()
-  (get-database (backend-database *backend*)))
+(defun current-database (&optional (backend *backend*))
+  (get-database (backend-database backend) (backend-database-oid backend)))
 
 (defun strip-schema (name)
   (if (and (> (length name) 7)

@@ -2,7 +2,7 @@
 
 (in-package #:pg)
 
-(defun extended-execute-standalone-utility (stream state ast operation)
+(defun extended-execute-standalone-utility (stream state ast)
   "Close the Parse/Bind horizon before a standalone utility and emit its tag
 when the utility completes, while preserving the surrounding Sync."
   (when (and (extended-query-state-implicit-p state)
@@ -14,18 +14,14 @@ when the utility completes, while preserving the surrounding Sync."
     (setf (extended-query-state-implicit-p state) nil))
   (let ((*deferred-command-completes* nil))
     (let ((*defer-command-complete-p* t))
-      (funcall operation stream ast))
+      (cond ((concurrent-index-ddl-p ast) (execute-concurrent-index stream ast))
+            ((database-ddl-p ast) (execute-statement stream ast))
+            (t (exec-vacuum stream ast))))
     (extended-clear-portals-for-backend *backend*)
     (dolist (response (nreverse *deferred-command-completes*))
       (apply #'send-command-complete response)))
   (clear-statement-timeout)
   t)
-
-(defun extended-execute-concurrent-index (stream state ast)
-  (extended-execute-standalone-utility stream state ast #'execute-concurrent-index))
-
-(defun extended-execute-vacuum (stream state ast)
-  (extended-execute-standalone-utility stream state ast #'exec-vacuum))
 
 (defun publish-extended-portal-activity (portal)
   (let* ((statement (extended-portal-statement portal))
@@ -150,11 +146,8 @@ its own stream and analyzes its query without external parameters."
         (check-restricted-sql-statements (list (extended-statement-ast (extended-portal-statement portal)))))
       (let ((ast (extended-statement-ast (extended-portal-statement portal))))
         (recovery-check-statement ast)
-        (when (or (concurrent-index-ddl-p ast) (eq (getf ast :type) :vacuum))
-          (return-from extended-apply-execute
-            (if (eq (getf ast :type) :vacuum)
-                (extended-execute-vacuum stream state ast)
-                (extended-execute-concurrent-index stream state ast)))))
+        (when (extended-standalone-utility-p ast)
+          (return-from extended-apply-execute (extended-execute-standalone-utility stream state ast))))
       (when (eq (backend-state *backend*) :idle)
         (begin-query-transaction)
         (setf (extended-query-state-implicit-p state) t))

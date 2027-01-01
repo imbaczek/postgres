@@ -118,16 +118,11 @@
   "Measure the committed relation forks owned by one database.
 Relation files share base/ across databases, so use catalog ownership to exclude
 shared cluster files and other databases. An empty database has zero bytes."
-  (declare (ftype function catalog-relation-storage-nodes))
   (let ((nodes
           (with-write-lock
             (let ((database (or (sql-find-database identity)
                                 (if (stringp identity)
                                     (ereport "3D000" "database ~s does not exist" identity)
                                     (ereport "42704" "database with OID ~d does not exist" identity)))))
-              (delete-duplicates
-               (loop for relations in (list (database-tables database) (database-indexes database))
-                     nconc (loop for relation being the hash-values in relations
-                                 nconc (catalog-relation-storage-nodes relation)))
-               :test #'eql)))))
+              (database-storage-nodes database)))))
     (sql-storage-nodes-size nodes)))

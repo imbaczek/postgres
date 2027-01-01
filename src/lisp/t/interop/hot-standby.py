@@ -1,10 +1,13 @@
 """Compare disabled hot standby, continued replay and promotion on owned peers."""
 import argparse
+from contextlib import closing
 import importlib
 from pathlib import Path
 import signal
 import subprocess
 import sys
+
+from parking_wire import RawConnection, WireError
 
 peer = importlib.import_module('backend-admission')
 
@@ -29,6 +32,44 @@ def disabled(port):
     return True
 
 
+def check_database_drop(sql, reader, port, native):
+    """Replaying DROP evicts only sessions pinned to the original database."""
+    lookup = "SELECT oid FROM pg_database WHERE datname='standby_drop'"
+    before = reader.query(lookup)
+    assert len(before) == 1
+    reader.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+    other = reader.query("SELECT id FROM hot_standby_data ORDER BY id")
+    with closing(RawConnection(port, database="standby_drop")) as session, \
+            closing(RawConnection(port, database="standby_drop")) as idle:
+        session.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        assert session.query("SELECT n FROM original") == [["41"]]
+        sql.query("DROP DATABASE standby_drop")
+        sql.query("CREATE DATABASE standby_drop")
+        for old in (session, idle):
+            old.socket.settimeout(45)
+            kind, body = old.receive()
+            assert kind == b"E", (kind, body)
+            error = old.error_fields(body)
+            assert (error.get("S"), error.get("C")) == ("FATAL", "57P04"), error
+    if native:
+        # Unrelated snapshots defer native catalog installation. Eviction
+        # closes the old identity even before DROP can reach the disk.
+        assert reader.query(lookup) == before
+        try:
+            with closing(RawConnection(port, database="standby_drop")):
+                raise AssertionError("standby reopened the dropped database")
+        except WireError as error:
+            assert error.sqlstate == "3D000", error
+    assert other and reader.query("SELECT id FROM hot_standby_data ORDER BY id") == other
+    reader.query("COMMIT")
+    after = sql.query(lookup)
+    assert len(after) == 1 and after != before, (before, after)
+    peer.wait(lambda: reader.query(lookup) == after, 60)
+    with closing(RawConnection(port, database="standby_drop")) as session:
+        assert session.query("SELECT relname FROM pg_class WHERE relname='original'") == []
+    print("hot-standby: replayed DROP disconnected the old identity and preserved other clients PASS", flush=True)
+
+
 def exercise(base, root, executable, port, native, processes):
     source, standby = root / 'source', root / 'standby'
     for directory in (source, standby):
@@ -45,6 +86,10 @@ def exercise(base, root, executable, port, native, processes):
     try:
         sql.query('CREATE TABLE hot_standby_data (id integer PRIMARY KEY)')
         sql.query('INSERT INTO hot_standby_data VALUES (1)')
+        sql.query("CREATE DATABASE standby_drop")
+        with closing(RawConnection(port, database="standby_drop")) as client:
+            client.query("CREATE TABLE original(n int PRIMARY KEY)")
+            client.query("INSERT INTO original VALUES(41)")
         if native:
             (standby / 'data').mkdir(mode=0o700)
             peer.control(base, source / 'control.sock',
@@ -78,6 +123,7 @@ def exercise(base, root, executable, port, native, processes):
         try:
             assert reader.query('SHOW hot_standby') == [['on']]
             assert reader.query('SHOW in_hot_standby') == [['on']]
+            check_database_drop(sql, reader, port + 1, native)
             assert reader.query(
                 "SELECT setting, unit, context, vartype, pending_restart FROM pg_catalog.pg_settings "
                 "WHERE name='hot_standby'") == [['on', None, 'postmaster', 'bool', 'f']]

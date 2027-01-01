@@ -182,12 +182,26 @@
                 *autovacuum-current-job* nil))))))
 
 (defun call-with-maintenance-backend (database application-name function)
-  "Run one maintenance job with its own database backend and snapshot bindings."
+  "Protect a database from DROP for the lifetime of an internal worker.
+Selection and startup can straddle DROP and name reuse. A stale selection
+must never attach to the replacement, even for an automatic partition job."
   (let ((*backend* (make-backend :database (database-name database)
+                                 :database-oid (database-oid database)
                                  :application-name application-name))
-        (*current-snapshot* nil))
-    (unwind-protect (funcall function)
-      (end-backend-session))))
+        (*current-snapshot* nil)
+        (registered nil))
+    (unwind-protect
+         (progn
+           (with-catalog-lock
+             (unless (eq database (gethash (database-name database) (catalog-databases *catalog*)))
+               (return-from call-with-maintenance-backend :stale))
+             (sb-sys:without-interrupts
+               (incf (database-maintenance-users database))
+               (setf registered t)))
+           (funcall function))
+      (when registered
+        (unwind-protect (end-backend-session)
+          (with-catalog-lock (decf (database-maintenance-users database))))))))
 
 (defun run-autovacuum-job (job stop-requested-p &key definition-revision ordinary-autovacuum-p)
   "Run the selected incarnation and target in a dedicated backend context."

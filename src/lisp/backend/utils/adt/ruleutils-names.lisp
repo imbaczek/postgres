@@ -11,32 +11,34 @@
     (write-char #\" stream)))
 
 (defparameter +sql-keywords-needing-identifier-quotes+
-  (loop with keywords = (make-hash-table :test #'equal)
-        for name in
-        '("all" "analyse" "analyze" "and" "any" "array" "as" "asc"
-          "asymmetric" "authorization" "between" "bigint" "binary" "bit" "boolean" "both"
-          "case" "cast" "char" "character" "check" "coalesce" "collate" "collation"
-          "column" "concurrently" "constraint" "create" "cross" "current_catalog" "current_date" "current_role"
-          "current_schema" "current_time" "current_timestamp" "current_user" "dec" "decimal" "default" "deferrable"
-          "desc" "distinct" "do" "else" "end" "except" "exists" "extract"
-          "false" "fetch" "float" "for" "foreign" "freeze" "from" "full"
-          "grant" "greatest" "group" "grouping" "having" "ilike" "in" "initially"
-          "inner" "inout" "int" "integer" "intersect" "interval" "into" "is"
-          "isnull" "join" "json" "json_array" "json_arrayagg" "json_exists" "json_object" "json_objectagg"
-          "json_query" "json_scalar" "json_serialize" "json_table" "json_value" "lateral" "leading" "least"
-          "left" "like" "limit" "localtime" "localtimestamp" "merge_action" "national" "natural"
-          "nchar" "none" "normalize" "not" "notnull" "null" "nullif" "numeric"
-          "offset" "on" "only" "or" "order" "out" "outer" "overlaps"
-          "overlay" "placing" "position" "precision" "primary" "real" "references" "returning"
-          "right" "row" "select" "session_user" "setof" "similar" "smallint" "some"
-          "substring" "symmetric" "system_user" "table" "tablesample" "then" "time" "timestamp"
-          "to" "trailing" "treat" "trim" "true" "union" "unique" "user"
-          "using" "values" "varchar" "variadic" "verbose" "when" "where" "window"
-          "with" "xmlattributes" "xmlconcat" "xmlelement" "xmlexists" "xmlforest" "xmlnamespaces" "xmlparse"
-          "xmlpi" "xmlroot" "xmlserialize" "xmltable")
-        do (setf (gethash name keywords) t)
-        finally (return keywords))
-  "Non-unreserved keywords from the pinned PostgreSQL parser keyword table.")
+  (let ((keywords (make-hash-table :test #'equal)))
+    (dolist (name '("all" "analyse" "analyze" "and" "any" "array" "as" "asc"
+                    "asymmetric" "both" "case" "cast" "check" "collate" "column" "constraint"
+                    "create" "current_catalog" "current_date" "current_role" "current_time" "current_timestamp" "current_user" "default"
+                    "deferrable" "desc" "distinct" "do" "else" "end" "except" "false"
+                    "fetch" "for" "foreign" "from" "grant" "group" "having" "in"
+                    "initially" "intersect" "into" "lateral" "leading" "limit" "localtime" "localtimestamp"
+                    "not" "null" "offset" "on" "only" "or" "order" "placing"
+                    "primary" "references" "returning" "select" "session_user" "some" "symmetric" "system_user"
+                    "table" "then" "to" "trailing" "true" "union" "unique" "user"
+                    "using" "variadic" "when" "where" "window" "with"))
+      (setf (gethash name keywords) :reserved))
+    (dolist (name '("authorization" "binary" "collation" "concurrently" "cross" "current_schema" "freeze" "full"
+                    "ilike" "inner" "is" "isnull" "join" "left" "like" "natural"
+                    "notnull" "outer" "overlaps" "right" "similar" "tablesample" "verbose"))
+      (setf (gethash name keywords) :type-function))
+    (dolist (name '("between" "bigint" "bit" "boolean" "char" "character" "coalesce" "dec"
+                    "decimal" "exists" "extract" "float" "greatest" "grouping" "inout" "int"
+                    "integer" "interval" "json" "json_array" "json_arrayagg" "json_exists" "json_object" "json_objectagg"
+                    "json_query" "json_scalar" "json_serialize" "json_table" "json_value" "least" "merge_action" "national"
+                    "nchar" "none" "normalize" "nullif" "numeric" "out" "overlay" "position"
+                    "precision" "real" "row" "setof" "smallint" "substring" "time" "timestamp"
+                    "treat" "trim" "values" "varchar" "xmlattributes" "xmlconcat" "xmlelement" "xmlexists"
+                    "xmlforest" "xmlnamespaces" "xmlparse" "xmlpi" "xmlroot" "xmlserialize" "xmltable"))
+      (setf (gethash name keywords) :column))
+    keywords)
+  "Non-unreserved keywords from parser/kwlist.h. SQL display quotes every
+entry. The ColId grammar also admits unquoted column-name keywords.")
 
 (defun catalog-display-identifier (name)
   "Render an identifier with PostgreSQL's minimal quoting rules."

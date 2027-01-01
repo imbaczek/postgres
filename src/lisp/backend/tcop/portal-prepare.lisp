@@ -94,7 +94,7 @@
              (procedure-result-targets (getf (cdddr (or bound-call (prepare-call-statement ast))) :fields))))
     ((:do :move-cursor :deallocate :set :reset :copy-from :copy-to) nil)
     (otherwise
-     (let ((prepared (plan-dml-subqueries (analyze-dml-subqueries ast :defer-inference-p t))))
+     (let ((prepared (prepare-dml-subqueries ast :defer-inference-p t)))
        (mapcar #'target->result-column (getf prepared :returning))))))
 
 (defun extended-result-signature (columns)

@@ -660,7 +660,7 @@
           (rove:ok (null (plpgsql-loop-return-query-projection (first (parse-statements sql)))))))))
 
 (rove:deftest return-query-setting-targets-read-live-values
-    (let* ((*catalog* (make-catalog :next-oid 20000))
+    (let* ((*catalog* (make-bootstrap-catalog))
            (*backend* (make-backend))
            (*plpgsql-loop-expressions*
              (make-plpgsql-loop-expression-cache :variables *plpgsql-variables*))
@@ -693,7 +693,7 @@
         (rove:ok (prepare-plpgsql-return-query-setting-targets unqualified t)))))
 
 (rove:deftest return-query-call-cache-rebinds-live-arguments
-    (let* ((*catalog* (make-catalog :next-oid 20000))
+    (let* ((*catalog* (make-bootstrap-catalog))
            (*backend* (make-backend))
            (*plpgsql-execution-p* t)
            (*plpgsql-argument-values* (vector +null+))
@@ -746,7 +746,7 @@
           (rove:ok (null (cached-plpgsql-return-query-call query)))))))
 
 (rove:deftest loop-return-query-call-reuses-live-locals-and-literals
-    (let* ((*catalog* (make-catalog :next-oid 20000))
+    (let* ((*catalog* (make-bootstrap-catalog))
            (*backend* (make-backend))
            (*plpgsql-execution-p* t)
            (*select-plpgsql-return-query-call* :empty)
@@ -792,7 +792,7 @@
       (rove:ok (null (cached-plpgsql-loop-return-query-call query)))))
 
 (rove:deftest dynamic-return-query-call-reuses-only-matching-typed-plans
-    (let* ((*catalog* (make-catalog :next-oid 20000))
+    (let* ((*catalog* (make-bootstrap-catalog))
            (*backend* (make-backend))
            (*select-plpgsql-execute-cache* :pending)
            (*plpgsql-execute-cache* :pending)
@@ -840,7 +840,7 @@
           (rove:ok (null (cached-dynamic-plpgsql-return-query-call query entry)))))))
 
 (rove:deftest return-query-setting-cache-follows-routine-catalogs
-    (let* ((*catalog* (make-catalog :next-oid 20000))
+    (let* ((*catalog* (make-bootstrap-catalog))
            (*backend* (make-backend))
            (*plpgsql-loop-expressions*
              (make-plpgsql-loop-expression-cache :variables *plpgsql-variables*))
@@ -1558,7 +1558,7 @@
         (rove:ok (null (check-routine-owner routine))))))
 
 (rove:deftest test-native-routine-drop-uses-role-identity
-    (let* ((*catalog* (make-catalog :roles (make-hash-table :test #'equal)))
+    (let* ((*catalog* (make-bootstrap-catalog))
            (*backend* (make-backend :startup-user "drop_actor"))
            (transaction (make-catalog-transaction (current-database)))
            (role (make-pg-role :oid 17001 :name "drop_actor")))

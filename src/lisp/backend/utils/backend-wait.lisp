@@ -108,9 +108,13 @@ in C, this defers termination during cleanup. Waiters still receive wakeups.")
              (not (eq backend *exiting-backend*))
              (not (backend-wal-failure backend))
              (not (eq backend *physical-slot-cold-cleanup-owner*)))
-    (setf (backend-termination-pending backend) nil
-          (backend-cancel-pending backend) nil)
-    (ereport-fatal "57P01" "terminating connection due to administrator command"))
+    (let ((reason (backend-termination-pending backend)))
+      (setf (backend-termination-pending backend) nil
+            (backend-cancel-pending backend) nil)
+      (if (eq reason :database-dropped)
+          (ereport-fatal "57P04" "terminating connection due to conflict with recovery"
+                         :detail "User was connected to a database that must be dropped.")
+          (ereport-fatal "57P01" "terminating connection due to administrator command"))))
   (values))
 
 (defun check-for-interrupts ()

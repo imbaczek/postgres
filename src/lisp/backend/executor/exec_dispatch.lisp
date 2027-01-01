@@ -118,6 +118,7 @@ without a change; each actual publication captures its own schema precondition."
                       (setf copy-row-count (exec-copy-from stream ast)))
                      (:explain (exec-explain stream ast))
                      (:analyze (exec-analyze stream ast))
+                     ((:create-database :drop-database) (exec-database-ddl stream ast))
                      ((:insert :update :delete :merge) (execute-row-change stream ast))
                      (:truncate (exec-truncate stream ast))
                      (:create-table (if stage-mode
@@ -209,6 +210,8 @@ without a change; each actual publication captures its own schema precondition."
   "Run a statement in the current transaction or in an ordinary autocommit scope."
   (when (concurrent-index-ddl-p ast)
     (ereport "25001" "concurrent index commands must run as top-level statements"))
+  (when (database-ddl-p ast)
+    (check-database-ddl-admission ast *simple-query-multiple-statements-p*))
   (let ((stage-mode (catalog-ddl-mode ast)))
     (flet ((execute ()
              (execute-in-transaction-body stream ast stage-mode require-staged-ddl-p)))

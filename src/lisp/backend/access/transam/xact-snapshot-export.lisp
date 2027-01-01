@@ -70,10 +70,9 @@ excluded, so a sequence advance before slot publication remains streamable."
       (wal-capture-snapshot-boundary-under-writer-lock
        (backend-command-id backend) registration)
     (setf (snapshot-sequence-database-oid snapshot)
-          (database-oid (get-database (backend-database backend)))
+          (database-oid (current-database backend))
           (snapshot-sequence-states snapshot)
-          (catalog-sequence-bootstrap-snapshot
-           (get-database (backend-database backend)))
+          (catalog-sequence-bootstrap-snapshot (current-database backend))
           (snapshot-sequence-state-captured-p snapshot) t)
     (wal-register-logical-catalog-event-interest-under-writer-lock
      registration database-oid)

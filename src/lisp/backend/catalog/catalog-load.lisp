@@ -93,12 +93,16 @@ empty ACL is legal. An individual item must grant at least one privilege."
       (let ((*read-eval* nil))
         (catalog-from-sexp (read s))))))
 
+(defun make-bootstrap-catalog ()
+  "Seed pg_database once at initdb, using the fixed OIDs from pg_database.h."
+  (let ((catalog (make-catalog)))
+    (loop for (oid name) in '((1 "template1") (4 "template0") (5 "postgres"))
+          do (setf (gethash name (catalog-databases catalog)) (make-database :name name :oid oid)))
+    catalog))
+
 (defun catalog-init (&key initialize)
-  (setf *catalog* (if initialize (make-catalog) (load-catalog)))
+  (setf *catalog* (if initialize (make-bootstrap-catalog) (load-catalog)))
   (check-primary-catalog-identity *catalog* *wal-control-metadata*)
-  (unless (gethash "postgres" (catalog-databases *catalog*))
-    (let ((db (make-database :name "postgres" :oid (allocate-oid))))
-      (setf (gethash "postgres" (catalog-databases *catalog*)) db)
-      (save-catalog)))
+  (when initialize (save-catalog))
   (catalog-refresh-oldest-relfrozenxid)
   (values))

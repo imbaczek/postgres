@@ -332,6 +332,22 @@ Updating source membership does not change existing snapshots."
       (setf (getf *physical-recovery-state* :source-checkpoint)
             (wal-checkpoint-record-snapshot record)))))
 
+(defun physical-disconnect-dropped-databases (before after)
+  "Return the OID removed by this standalone DROP and disconnect its clients.
+Like ResolveRecoveryConflictWithDatabaseId, run with admission closed.
+Each DROP has its own catalog terminal even if the name is reused immediately."
+  (when (and before (not *physical-replay-restarting-p*)
+             (< (hash-table-count (catalog-databases after))
+                (hash-table-count (catalog-databases before))))
+    (loop for db being the hash-values of (catalog-databases before)
+          for new = (gethash (database-name db) (catalog-databases after))
+          for oid = (database-oid db)
+          unless (and new (eql oid (database-oid new)))
+            do (dolist (backend (list-backends))
+                 (when (eql oid (backend-database-oid backend))
+                   (terminate-backend backend :database-dropped-p t)))
+               (return oid))))
+
 (defun physical-replay-publish-terminal (record next-xid reservation source-xids
                                          &key (resource-fact (getf *physical-recovery-state* :source-resource-fact))
                                            (fpw-fact (getf *physical-recovery-state* :source-fpw-fact))
@@ -351,8 +367,9 @@ Check resource limits after the durable terminal and its fact are published."
       (let ((*catalog* catalog)) (physical-recovery-check-live-files)))
     (apply #'physical-replay-publish-progress record next-xid reservation source-xids
            (physical-replay-fact-arguments resource-fact fpw-fact logical-fact))
+    (physical-disconnect-dropped-databases *catalog* catalog)
     (setf *catalog* catalog)
-    ;; Idle standby connections survive the closed replay admission gate.
+    ;; Other idle connections retain their prepared statements.
     (when (wal-catalog-terminal-type-p (wal-record-type record))
       (incf *catalog-durable-generation*))
     (catalog-refresh-oldest-relfrozenxid)

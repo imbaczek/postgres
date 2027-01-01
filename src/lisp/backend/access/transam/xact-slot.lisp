@@ -25,7 +25,7 @@
   (let* ((backend *backend*)
          (registration (make-snapshot-registration))
          (owner (gensym "STANDARD-LOGICAL-SLOT-"))
-         (database-id (database-oid (get-database (backend-database backend))))
+         (database-id (database-oid (current-database backend)))
          (schema-lease nil) (installed nil) (returned nil))
     (unwind-protect
          (progn
@@ -124,7 +124,7 @@ snapshot lifecycle."
          (registration (make-snapshot-registration))
          (owner (gensym "LOGICAL-SNAPSHOT-SLOT-"))
          (database-id
-           (database-oid (get-database (backend-database backend))))
+           (database-oid (current-database backend)))
          (schema-lock-held nil)
          (published nil)
          (registered nil)
@@ -304,7 +304,7 @@ A failed copy can leave the named slot for the caller to remove."
       (let ((registration (make-snapshot-registration))
             (slot-owner (gensym "EXPORTED-SNAPSHOT-SLOT-"))
             (database-id
-              (database-oid (get-database (backend-database backend))))
+              (database-oid (current-database backend)))
             (started nil)
             (body-completed nil)
             (initial-copy-committed-p nil)

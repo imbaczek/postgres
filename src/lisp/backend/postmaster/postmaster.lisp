@@ -260,7 +260,7 @@ was the last one and a smart/fast shutdown is in progress."
 
 ;;; ---- pg_cancel_backend / pg_terminate_backend ----
 
-(defun terminate-backend (backend)
+(defun terminate-backend (backend &key database-dropped-p)
   "Request termination of BACKEND, including while it is idle.
 Publish the pending flag under the admission mutex and wake admission waiters.
 The requester remains interrupt-masked through unlock and queuing the target
@@ -276,7 +276,7 @@ nothing if a cooperative check has already delivered it."
             (sb-thread:with-mutex ((backend-frame-lock backend))
               (when (eq thread (backend-thread backend))
                 (setf current t
-                      (backend-termination-pending backend) t)
+                      (backend-termination-pending backend) (if database-dropped-p :database-dropped t))
                 (sb-thread:condition-broadcast *live-operation-cv*))))
           (when current
             (if self-p

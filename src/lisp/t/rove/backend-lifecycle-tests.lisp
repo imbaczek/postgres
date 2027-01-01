@@ -445,7 +445,7 @@
 (rove:deftest implicit-packet-error-restores-custom-setting
     (flet ((check-rollback (failure expected)
              (let* ((*backend* (make-backend))
-                    (*catalog* (make-catalog))
+                    (*catalog* (make-bootstrap-catalog))
                     (sql (concatenate 'string
                                       "SELECT set_config('regression.setting','changed',false); "
                                       failure)))
@@ -995,7 +995,7 @@
                       "off"))))
 
 (defun call-with-select-portal-test (function)
-  (let* ((*catalog* (make-catalog))
+  (let* ((*catalog* (make-bootstrap-catalog))
          (*backend* (make-backend :explicit t))
          (*extended-query-state* (extended-query-state-for-backend *backend*))
          (*active-snapshot-set* (make-hash-table :test #'eq))

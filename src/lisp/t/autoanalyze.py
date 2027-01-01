@@ -157,9 +157,7 @@ def verify_rewrite_accounting(db, server):
 
 
 def verify_database_scope(port, db, server):
-    # pg-lisp creates a database on first use.
-    if server is None:
-        db.query("CREATE DATABASE p15_other")
+    db.query("CREATE DATABASE p15_other")
     db.query("CREATE TABLE same_name (id int) WITH (autovacuum_enabled=false)")
     db.query("INSERT INTO same_name VALUES (1)")
     flush(db, server)

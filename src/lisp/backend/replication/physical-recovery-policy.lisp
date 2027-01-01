@@ -106,8 +106,14 @@ the target's history is unavailable and recovery must wait."
             :timeline-target-reached
             :timeline-history-unavailable))))
 
+(defun physical-recovery-policy-fence (store &rest fields)
+  "Bind an in-memory replay decision to the exact input and applied frontier."
+  (list* :policy (getf *physical-recovery-state* :timeline-policy)
+         :store store :selection (physical-store-selection store)
+         :applied *last-replay-lsn* fields))
+
 (defun physical-recovery-policy-fence-current-p (fence store policy)
-  "Recognize exhaustion only for the exact replay witness that found it.
+  "Reuse a replay decision only at the frontier where it was made.
 A changed policy, store, selection or applied LSN invalidates the witness and
 allows replay to examine the durable prefix again."
   (and fence
@@ -129,8 +135,7 @@ Semantic scans do not call this: only the replay consumer owns this cache."
             (admin-log "recovery is waiting for timeline ~d; received history follows another branch"
                        (getf policy :target)))
           (setf (getf *physical-recovery-state* :timeline-replay-fence)
-                (list :policy policy :store store :selection (physical-store-selection store)
-                      :applied *last-replay-lsn* :reason result)))
+                (physical-recovery-policy-fence store :reason result)))
         (remf *physical-recovery-state* :timeline-replay-fence)))
   result)
 

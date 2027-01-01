@@ -35,18 +35,23 @@
                           (error condition)))))
         +null+)))
 
+(defparameter +template-database-acl+
+  (make-catalog-array :aclitem
+                      (list (sql-makeaclitem 0 +bootstrap-role-oid+ "CONNECT" nil)
+                            (sql-makeaclitem +bootstrap-role-oid+ +bootstrap-role-oid+
+                                             "CREATE,TEMP,CONNECT" nil)))
+  "The two protected initdb templates share a fixed, read-only ACL.")
+
 (defun sql-database-rows ()
-  "Project live database identities and the cluster's fixed UTF-8 metadata."
+  "Project installed databases, including initdb's CONNECT-only public
+template grant. New databases have the ordinary implicit database ACL."
   (with-write-lock
-    (let ((rows nil))
-      (maphash (lambda (name database)
-                 ;; Databases use the bootstrap owner, built-in collation,
-                 ;; and implicit privileges. There is no per-database override.
-                 (push (vector (database-oid database) name +bootstrap-role-oid+ 6
-                               (char-code #\b) "C" "C" "C" +null+ +null+
-                               +sql-default-tablespace-oid+) rows))
-               (catalog-databases *catalog*))
-      rows)))
+    (loop for database being the hash-values of (catalog-databases *catalog*)
+          for template-p = (not (null (database-template-p database)))
+          collect (vector (database-oid database) (database-name database) +bootstrap-role-oid+ 6
+                          (char-code #\b) template-p (database-allow-connections-p database) nil -1
+                          +sql-default-tablespace-oid+ "C" "C" "C" +null+ +null+
+                          (if template-p +template-database-acl+ +null+)))))
 
 (defun sql-find-database (identity)
   "Resolve a database by name or OID while the caller holds the catalog lock."
@@ -57,12 +62,12 @@
               when (= (database-oid db) identity) return db))))
 
 (defun sql-shared-description-rows ()
-  "Project shared descriptions for the bootstrap objects admitted by this cluster."
+  "Descriptions belong to the initial objects, never to a reused name."
   (with-write-lock
-    (let ((database (sql-find-database "postgres")))
-      (when database
-        (list (vector (database-oid database) 1262
-                      "default administrative connection database"))))))
+    (loop for (oid description) in '((1 "default template for new databases")
+                                     (4 "unmodifiable empty database")
+                                     (5 "default administrative connection database"))
+          when (sql-find-database oid) collect (vector oid 1262 description))))
 
 (defun sql-shared-object-description (oid catalog-name)
   "Look up a description using the same shared catalog rows as SQL scans."

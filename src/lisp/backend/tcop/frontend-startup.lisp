@@ -137,27 +137,26 @@ Like C ReportChangedGUCOptions, recovery can only change from on to off."
         (admit-startup-backend-with-configuration backend configuration peer peer-port))))
 
 (defun startup-database (name)
-  "Resolve the startup database, serializing creation with other catalog writers."
-  (or (with-catalog-lock
-        (gethash name (catalog-databases *catalog*)))
-      (with-write-catalog-locks
-        ;; Another backend may have created it while we waited for the write lock.
-        (or (gethash name (catalog-databases *catalog*))
-            (progn
-              (when (or (recovery-in-progress-p) (restricted-sql-session-p))
-                (ereport-fatal "3D000" "database ~s does not exist" name))
-              (call-with-catalog-durability-rollback-under-lock
-               (lambda () (remhash name (catalog-databases *catalog*)))
-               (lambda ()
-                 (prog1 (get-database name)
-                   (save-catalog)))))))))
+  "Publish the admitted database identity under the same lock as DROP.
+Authentication may finish before a concurrent database change commits."
+  (with-catalog-lock
+    (let ((database (gethash name (catalog-databases *catalog*))))
+      (when (or (null database)
+                (and *physical-recovery-state*
+                     (eql (database-oid database)
+                          (getf (physical-deferred-catalog-fence) :dropped-database))))
+        (ereport-fatal "3D000" "database ~s does not exist" name))
+      (unless (database-allow-connections-p database)
+        (ereport-fatal "55000" "database ~s is not currently accepting connections" name))
+      (setf (backend-database-oid *backend*) (database-oid database))
+      database)))
 
 (defun finish-startup (stream params dbname)
   "Send startup parameters for an admitted backend."
   (send-auth-ok stream)
   (session-apply-startup-options params)
   (unless (eq (backend-replication-mode *backend*) :physical)
-    (setf (backend-database-oid *backend*) (database-oid (startup-database dbname))))
+    (startup-database dbname))
   (send-parameter-status stream "server_version" *server-version*)
   (session-report-parameter stream "search_path" (session-search-path))
   (send-parameter-status stream "server_version_num" (princ-to-string *server-version-num*))

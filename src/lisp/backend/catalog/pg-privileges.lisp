@@ -149,8 +149,11 @@ When PUBLIC-P is true, accept the PUBLIC pseudo-role."
        privileges
        (lambda (privilege)
          (cond
-           ((member privilege '("CONNECT" "TEMP" "TEMPORARY") :test #'string-equal)
-            (setf granted-p t) t)
+           ((string-equal privilege "CONNECT") (setf granted-p t) t)
+           ((member privilege '("TEMP" "TEMPORARY") :test #'string-equal)
+            (when (or all-p (and database (not (database-template-p database))))
+              (setf granted-p t))
+            t)
            ((member privilege '("CREATE" "CREATE WITH GRANT OPTION"
                                 "CONNECT WITH GRANT OPTION" "TEMP WITH GRANT OPTION"
                                 "TEMPORARY WITH GRANT OPTION") :test #'string-equal)

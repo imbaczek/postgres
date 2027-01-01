@@ -948,7 +948,7 @@
                         (admit #'admit-staged-view-ddl))))))
 
 (rove:deftest routine-oid-registry-resolves-native-and-staged-descriptors
-    (let* ((*catalog* (make-catalog :next-oid 20000))
+    (let* ((*catalog* (make-bootstrap-catalog))
            (*backend* (make-backend))
            (database (current-database))
            (routine (make-pg-routine :oid 10001 :schema "public" :name "answer"
@@ -979,7 +979,7 @@
       (rove:ok (eq (sql-routine-by-oid 10001) routine))))
 
 (rove:deftest routine-name-index-respects-accepted-map-and-private-overlay
-    (let* ((*catalog* (make-catalog :next-oid 20000))
+    (let* ((*catalog* (make-bootstrap-catalog))
            (*backend* (make-backend))
            (database (current-database))
            (old (make-pg-routine :oid 10001 :schema "public" :name "answer"
@@ -1098,7 +1098,7 @@
         (rove:ok (null *sql-search-path-cache*)))))
 
 (rove:deftest prepared-routine-binding-distinguishes-private-descriptors
-    (let* ((*catalog* (make-catalog :next-oid 20000))
+    (let* ((*catalog* (make-bootstrap-catalog))
            (*backend* (make-backend))
            (database (current-database))
            (transaction (make-catalog-transaction database))
@@ -1117,7 +1117,7 @@
       (rove:ok (prepared-routine-bindings-current-p bindings))))
 
 (rove:deftest stored-routine-cache-follows-published-map
-    (let* ((*catalog* (make-catalog :next-oid 20000))
+    (let* ((*catalog* (make-bootstrap-catalog))
            (*backend* (make-backend))
            (*select-stored-routine-cache* :empty)
            (database (current-database))
@@ -1153,51 +1153,66 @@
           (publish recreated))
         (rove:ok (signals-sqlstate-p "42883" (lookup-stored-routine-for-call pick))))))
 
-(rove:deftest startup-database-creation-serializes-catalog-publication
-    (let* ((*catalog* (make-catalog :next-oid 20000))
+(rove:deftest database-ddl-serializes-catalog-publication
+    (let* ((*catalog* (make-bootstrap-catalog))
            (*backend* (make-backend))
            (original-save (symbol-function 'save-catalog))
            (saved nil))
       (unwind-protect
            (progn
              (setf (symbol-function 'save-catalog)
-                   (lambda ()
+                   (lambda (&key final-ddl-p applied-logical-event-id deferred-relations)
+                     (assert (null deferred-relations))
                      (push (list (sb-thread:holding-mutex-p *write-lock*)
-                                 (sb-thread:holding-mutex-p *catalog-lock*))
+                                 (sb-thread:holding-mutex-p *catalog-lock*)
+                                 final-ddl-p applied-logical-event-id)
                            saved)))
-             (let ((created (startup-database "startup_probe")))
+             (let* ((created (publish-database-change '(:type :create-database :name "startup_probe")))
+                    (*backend* (make-backend :database "startup_probe")))
                (rove:ok (string= (database-name created) "startup_probe"))
                (rove:ok (eq created (startup-database "startup_probe")))
-               (rove:ok (equal saved '((t t))))))
+               (rove:ok (signals-sqlstate-p "3D000" (startup-database "absent")))
+               (rove:ok (equal saved '((t t t nil))))))
         (setf (symbol-function 'save-catalog) original-save))))
 
-(rove:deftest startup-database-creation-respects-durability-boundary
-    (let* ((*catalog* (make-catalog :next-oid 20000))
+(rove:deftest database-ddl-respects-durability-boundary
+    (let* ((*catalog* (make-bootstrap-catalog))
            (*backend* (make-backend))
            (original-save (symbol-function 'save-catalog))
            (failure :before)
+           (next (catalog-next-oid *catalog*))
            (saves 0))
       (unwind-protect
            (progn
              (setf (symbol-function 'save-catalog)
-                   (lambda ()
+                   (lambda (&key final-ddl-p applied-logical-event-id deferred-relations)
+                     (assert (null deferred-relations))
+                     (assert (and final-ddl-p (not applied-logical-event-id)))
                      (incf saves)
                      (when failure
                        (setf *catalog-save-error-after-durable-p* (eq failure :after))
-                       (error "injected startup catalog save error"))))
-             (flet ((fails-as-injected-p (name)
-                      (handler-case (progn (startup-database name) nil)
+                       (error "injected database save error"))))
+             (flet ((fails-as-injected-p (type name)
+                      (handler-case (progn (publish-database-change (list :type type :name name)) nil)
                         (error (condition)
-                          (string= "injected startup catalog save error" (princ-to-string condition))))))
-               (rove:ok (fails-as-injected-p "retry_probe"))
+                          (string= "injected database save error" (princ-to-string condition))))))
+               (rove:ok (fails-as-injected-p :create-database "retry_probe"))
                (rove:ok (null (gethash "retry_probe" (catalog-databases *catalog*))))
+               (rove:ok (= next (catalog-next-oid *catalog*)))
                (setf failure nil)
-               (rove:ok (string= "retry_probe" (database-name (startup-database "retry_probe"))))
-               (setf failure :after)
-               (rove:ok (fails-as-injected-p "durable_probe"))
-               (let ((durable (gethash "durable_probe" (catalog-databases *catalog*))))
-                 (rove:ok (and durable (eq durable (startup-database "durable_probe")))))
-               (rove:ok (= saves 3))))
+               (let ((db (publish-database-change '(:type :create-database :name "retry_probe"))))
+                 (rove:ok (= next (database-oid db)))
+                 (setf failure :after)
+                 (rove:ok (fails-as-injected-p :create-database "durable_probe"))
+                 (rove:ok (= (1+ next) (database-oid (get-database "durable_probe"))))
+                 (setf failure :before)
+                 (rove:ok (fails-as-injected-p :drop-database "retry_probe"))
+                 (rove:ok (eq db (get-database "retry_probe")))
+                 (setf failure :after)
+                 (rove:ok (fails-as-injected-p :drop-database "retry_probe"))
+                 (rove:ok (null (gethash "retry_probe" (catalog-databases *catalog*))))
+                 (rove:ok (= (+ next 2) (catalog-next-oid *catalog*))))
+               (rove:ok (= saves 5))))
         (setf (symbol-function 'save-catalog) original-save))))
 
 (rove:deftest routine-default-dependency-validates-commit-image
@@ -1503,7 +1518,7 @@
                 (rove:ok (signals-sqlstate-p "40001" (catalog-transaction-prepare-database reset created-image))))))))))
 
 (rove:deftest native-routine-replacement-catalog-identity
-    (let* ((*catalog* (make-catalog :next-oid 20000))
+    (let* ((*catalog* (make-bootstrap-catalog))
            (*backend* (make-backend))
            (database (current-database))
            (oid 1397)
@@ -1601,7 +1616,7 @@
       (rove:ok (null (stored-routine-argument-layout routine '((:const 10) (:named-arg "rest" (:const 20))))))))
 
 (rove:deftest stored-variadic-ranking-uses-effective-call-types
-    (let* ((*catalog* (make-catalog :next-oid 20000))
+    (let* ((*catalog* (make-bootstrap-catalog))
            (*backend* (make-backend))
            (variadic (make-pg-routine :oid 19998 :schema "public" :name "variadic_probe"
                                       :argument-types '(:int4 :int4-array)
@@ -1627,7 +1642,7 @@
                         (visible-positional-routine-overloads (list earlier fixed) nil 2))))))
 
 (rove:deftest stored-view-native-variadic-binding-keeps-its-array
-    (let* ((*catalog* (make-catalog :next-oid 20000))
+    (let* ((*catalog* (make-bootstrap-catalog))
            (*backend* (make-backend))
            (*select-set-functions-allowed-p* t)
            (database (current-database))
@@ -1656,7 +1671,7 @@
         (rove:ok (equalp #("first_pub" "second_pub") (sql-array-elements array))))))
 
 (rove:deftest stored-view-call-preserves-explicit-array-bounds
-    (let* ((*catalog* (make-catalog :next-oid 20000))
+    (let* ((*catalog* (make-bootstrap-catalog))
            (*backend* (make-backend))
            (database (current-database))
            (oid 19998)
@@ -1721,7 +1736,7 @@
         (rove:ok (equal '("doomed") (pg-publication-sequences publication))))))
 
 (rove:deftest cascade-rejects-stale-table-expression-plan
-    (let* ((*catalog* (make-catalog :next-oid 20000))
+    (let* ((*catalog* (make-bootstrap-catalog))
            (*backend* (make-backend))
            (database (current-database))
            (transaction (make-catalog-transaction database))
@@ -1741,7 +1756,7 @@
           (rove:ok (eq replacement (aref (pg-class-columns table) 0)))))))
 
 (rove:deftest bound-routine-default-retains-native-resolution
-    (let* ((*catalog* (make-catalog :next-oid 20000))
+    (let* ((*catalog* (make-bootstrap-catalog))
            (*backend* (make-backend))
            (database (current-database))
            (transaction (make-catalog-transaction database))

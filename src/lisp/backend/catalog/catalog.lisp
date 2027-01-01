@@ -248,6 +248,9 @@ Older catalog entries may have a row count without a page count."
 (defstruct database
   name
   oid
+  ;; Internal workers are not registered connections. Protect their claim
+  ;; with the catalog mutex and never serialize it.
+  (maintenance-users 0 :type fixnum)
   (tables (make-hash-table :test #'equal))
   (indexes (make-hash-table :test #'equal))
   (sequences (make-hash-table :test #'equal))
@@ -259,6 +262,27 @@ Older catalog entries may have a row count without a page count."
   ;; Native procedures keep their bootstrap descriptors and stable OIDs.
   (native-routine-namespaces (make-hash-table :test #'eql))
   (applied-logical-event-ids (make-hash-table :test #'equal)))
+
+(defun database-template-p (database)
+  "Only the two initdb templates can serve as protected templates."
+  (member (database-oid database) '(1 4)))
+
+(defun database-allow-connections-p (database)
+  ;; template0 is the immutable clean source.
+  (not (eql 4 (database-oid database))))
+
+(defun database-empty-p (database)
+  "A fresh database may replace only a source with no database-local state.
+Check the persistent maps in DATABASE-TO-SEXP, ignoring derived lookup caches."
+  (flet ((empty (map) (zerop (hash-table-count map))))
+    (and (empty (database-tables database))
+         (empty (database-indexes database))
+         (empty (database-sequences database))
+         (empty (database-routines database))
+         (empty (database-publications database))
+         (empty (database-language-acls database))
+         (empty (database-native-routine-namespaces database))
+         (empty (database-applied-logical-event-ids database)))))
 
 (defun index-database-routines (database)
   "Derive lookup indexes from the routine map before publishing it."

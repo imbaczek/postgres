@@ -32,8 +32,34 @@
   (multiple-value-bind (names if-exists cascade) (parse-drop-targets p #'parse-view-name)
     (list :type :drop-view :names names :if-exists if-exists :cascade cascade)))
 
+(defun parse-create-database (p)
+  "Keep explicit DEFAULTs for duplicate checks, and distinguish ENCODING 6
+from the string '6'. Defer database and role lookups until Execute."
+  (let ((name (parse-col-id p)) (options nil))
+    (match-kw p "with")
+    (loop while (eq (pkind p) :ident)
+          for key = (if (match-kw p "connection")
+                        (progn (expect-kw p "limit") "connection_limit")
+                        (parse-col-id p))
+          do (match-op p "=")
+             (when (and (eq (pkind p) :ident) (not (token-quoted-p (pcur p)))
+                        (eq :reserved (gethash (pval p) +sql-keywords-needing-identifier-quotes+))
+                        (not (member (pval p) '("default" "true" "false" "on") :test #'string=)))
+               (syntax-error p))
+             (multiple-value-bind (value kind)
+                 (if (match-kw p "default")
+                     (values nil :default)
+                     (parse-utility-option-value p))
+               (when (eq kind :omitted) (syntax-error p))
+               (when (eq kind :ident)
+                 (when (zerop (length value)) (syntax-error p "zero-length delimited identifier"))
+                 (setf value (sql-name-input value)))
+               (push (list key value kind) options)))
+    (list :type :create-database :name name :options (nreverse options))))
+
 (defun parse-create (p)
   (cond
+    ((match-kw p "database") (parse-create-database p))
     ((match-kw p "role") (parse-role-options p :create-role))
     ((match-kw p "sequence") (parse-create-sequence p))
     ((match-kw p "publication") (parse-create-publication p))
@@ -252,6 +278,11 @@
 
 (defun parse-drop (p)
   (cond
+    ((match-kw p "database")
+     (let* ((if-exists (match-if-exists p)) (name (parse-col-id p)))
+       (when (or (kw-p p "with") (punct-p p #\())
+         (ereport "0A000" "DROP DATABASE options are not supported"))
+       (list :type :drop-database :name name :if-exists if-exists)))
     ((match-kw p "view") (parse-drop-view p))
     ((match-kw p "function") (parse-drop-function p))
     ((match-kw p "procedure") (parse-drop-function p nil t))
