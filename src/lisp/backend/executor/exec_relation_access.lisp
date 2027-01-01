@@ -187,7 +187,7 @@ admission. Nested statements and retained portals keep their horizon."
        (not *statement-snapshot-override*)))
 
 (defmacro with-partition-plan-retry ((check &optional (generation (gensym "GENERATION-"))) &body body)
-  "Repeat root planning if catalog publication overtook a partition scan.
+  "Repeat planning if catalog publication overtook a partition scan or write.
 Pass CHECK only to the initial admission. Its nonlocal exit releases the
 waiter's reservation before ownership or output, including for a plan
 which used to have no children. Bound retries under unrelated DDL churn."
@@ -203,7 +203,7 @@ which used to have no children. Bound retries under unrelated DDL churn."
                       (declare (dynamic-extent #',check))
                       (return-from ,done (progn ,@body)))))
                 (check-for-interrupts)
-             finally (ereport "40001" "catalog changed repeatedly during partition planning")))))
+             finally (ereport "40001" "catalog changed repeatedly during query planning")))))
 
 (defmacro with-registered-select-relations ((registered-relations relations &optional check)
                                             &body body)

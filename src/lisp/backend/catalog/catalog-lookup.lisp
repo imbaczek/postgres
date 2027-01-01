@@ -84,13 +84,16 @@
 (defun sql-visible-sequence-by-oid (oid database)
   (catalog-sequence-by-oid oid (catalog-visible-sequences database)))
 
+(defun find-foreign-key-constraint (table name)
+  (find name (pg-class-foreign-keys table) :key #'pg-foreign-key-name :test #'equal))
+
 (defun table-constraint-name-used-p (table name &optional (database (current-database)))
   (or (find name (pg-class-columns table)
             :test #'equal
             :key (lambda (column)
                    (and (not (pg-column-dropped-p column))
                         (getf (pg-column-not-null-constraint column) :name))))
-      (find name (pg-class-foreign-keys table) :key #'pg-foreign-key-name :test #'string=)
+      (find-foreign-key-constraint table name)
       (find name (pg-class-checks table) :key (lambda (check) (getf check :name)) :test #'string=)
       (find name (remove-if-not #'pg-index-constraint-p (table-indexes table database))
             :key #'pg-index-name :test #'string=)))

@@ -233,6 +233,70 @@
           (when worker (sb-thread:join-thread worker :timeout 5 :default :timeout))
           (release-relation-writer-xid 991004)))))
 
+(cl-spec:defproperty foreign-key-drop-admits-both-tables
+    ((target (range integer 0 2)) (renamed (member nil t)))
+  (:about staged-table-alteration-lock-nodes)
+  (:trials (:normal 36))
+  (with-test-catalog (db)
+    (let* ((relations (loop for i from 0 to 2
+                            for name = (format nil "t~d" i)
+                            collect (setf (gethash name (database-tables db))
+                                          (make-pg-class :name name :oid (+ 100 i)
+                                                         :relfilenode (+ 200 i) :columns #()))))
+           (child (first relations))
+           (name (if renamed "renamed" "fk"))
+           (transaction (make-catalog-transaction db))
+           (ast (first (parse-statements (format nil "ALTER TABLE t0 DROP CONSTRAINT ~a" name)))))
+      (setf (pg-class-foreign-keys child)
+            (list (make-pg-foreign-key :name "other" :oid 201 :referenced-table-oid 102)
+                  (make-pg-foreign-key :name name :oid 202 :referenced-table-oid (+ 100 target))))
+      (let ((nodes (staged-table-alteration-lock-nodes transaction child (list ast))))
+        (and (eq (catalog-ddl-mode ast) :staged)
+             (equal (sort nodes #'<) (if (zerop target) '(200) (list 200 (+ 200 target)))))))))
+
+(cl-spec:defproperty foreign-key-publication-preserves-waiters
+    ((edit (member :reloptions :privileges :row-array :column))
+     (before-p (member nil t))
+     (reset-p (member nil t)))
+  (:about catalog-transaction-stage catalog-transaction-prepare-live-tables catalog-install-live-table-update)
+  (:trials (:normal 64))
+  (let* ((database (make-database :name "postgres" :oid 5))
+         (keep (make-pg-foreign-key :oid 101 :name "keep"))
+         (keys (list (make-pg-foreign-key :oid 102 :name "remove") keep))
+         (child (make-pg-class :oid 100 :name "child" :relfilenode 73 :columns #() :foreign-keys keys))
+         (transaction (make-catalog-transaction database))
+         (view (copy-database database)))
+    (setf (gethash "child" (database-tables database)) child)
+    (dolist (action (if before-p (list edit :foreign-key) (list :foreign-key edit)))
+      (let ((changed (copy-pg-class (catalog-transaction-lookup transaction :table "child"))))
+        (ecase action
+          (:foreign-key (setf (pg-class-foreign-keys changed) (list keep)))
+          (:reloptions (setf (pg-class-autovacuum-options changed) '(:autovacuum_analyze_threshold 77)))
+          (:privileges (setf (pg-class-owner changed) 17000))
+          (:row-array (setf (pg-class-row-array-name changed) "__child"))
+          (:column (setf (pg-class-columns changed)
+                         (vector (make-pg-column :attnum 1 :name "v" :type :int4)))))
+        (unless (eq action :row-array) (incf (pg-class-definition-revision changed)))
+        (catalog-transaction-stage transaction :table "child" changed
+                                   :metadata-change (unless (eq action :column) action))))
+    (setf (database-tables view) (catalog-transaction-merged-name-map transaction :table))
+    (when reset-p (catalog-invalidate-reset-table-statistics view '(73)))
+    (let* ((updates (catalog-transaction-prepare-live-tables transaction database view))
+           (live (gethash "child" (database-tables view)))
+           (reuse-p (not (or (eq edit :column) reset-p))))
+      (and (eq (pg-class-foreign-keys child) keys)
+           (eq (eq child live) reuse-p)
+           (progn
+             (dolist (update updates)
+               (catalog-install-live-table-update (car update) (cdr update)))
+             (and (equal (pg-class-foreign-keys live) (list keep))
+                  (or reuse-p (eq (pg-class-foreign-keys child) keys))
+                  (= (pg-class-definition-revision live) (if (eq edit :row-array) 1 2))))))))
+
+(rove:deftest foreign-key-drop-lock-set
+    (unit-check-property 'foreign-key-drop-admits-both-tables)
+  (unit-check-property 'foreign-key-publication-preserves-waiters))
+
 (rove:deftest deferred-foreign-key-checks-follow-constraint-identity
     (with-test-catalog (db)
       (let* ((fk (make-pg-foreign-key :name "fk" :oid 7 :referenced-index-oid 4

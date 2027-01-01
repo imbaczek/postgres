@@ -13,43 +13,43 @@
                   (equal name (getf (pg-column-not-null-constraint column) :name))))
            (pg-class-columns table)))
 
-(defun foreign-key-rename-ddl-p (ast)
-  (and (eq (getf ast :type) :alter-table)
-       (eq (getf ast :action) :rename-constraint)
-       (null (getf ast :actions))
-       (with-write-lock
-         (let ((table (lookup-sql-user-relation (getf ast :table))))
-           (when table
-             (find (getf ast :constraint-name) (pg-class-foreign-keys table)
-                   :key #'pg-foreign-key-name :test #'string=))))))
+(defun staged-constraint-change-p (ast &key savepoint-p)
+  "Classify constraint edits that can use a private catalog. A local DROP
+must recheck even a missing name after waiting for a competing ADD.
+Subscriber no-ops still require the final DDL schema precondition."
+  (when (eq (getf ast :type) :alter-table)
+    (let ((actions (or (getf ast :actions) (list ast))))
+      (when (every (lambda (item) (member (getf item :action)
+                                          '(:rename-constraint :drop-constraint :add-foreign-key)))
+                   actions)
+        (with-write-lock
+          (let ((table (lookup-sql-user-relation (getf ast :table))))
+            (and table
+                 (loop for item in actions
+                       for name = (getf item :constraint-name)
+                       always (or (eq (getf item :action) :add-foreign-key)
+                                  (find-foreign-key-constraint table name)
+                                  (and (not savepoint-p) (find-not-null-constraint-column table name))
+                                  (and (eq (getf item :action) :drop-constraint)
+                                       (not (or *logical-event-schema-contract* *logical-event-apply-id*))
+                                       (not (table-constraint-name-used-p table name nil))))))))))))
 
 (defun staged-table-alteration-p (ast &optional (include-defaults-p t))
   (and (eq :alter-table (getf ast :type))
        (flet ((supported-action-p (action)
                 (let ((kind (getf action :action)))
-                  (or (member kind '(:add-column :drop-column :rename-column :set-not-null
+                  (or (member kind '(:add-foreign-key :add-column :drop-column :rename-column :set-not-null
                                      :drop-not-null :alter-column-type :set-autovacuum-options
                                      :reset-autovacuum-options))
                       (and include-defaults-p (member kind '(:set-default :drop-default)))))))
          (or (eq (getf ast :action) :owner)
              (supported-action-p ast)
              (some #'supported-action-p (getf ast :actions))
-             (foreign-key-rename-ddl-p ast)
-             (and (null (getf ast :actions))
-                  (member (getf ast :action) '(:rename-constraint :drop-constraint))
-                  (with-write-lock
-                    (let ((table (lookup-sql-relation (getf ast :table))))
-                      (and table
-                           (find-not-null-constraint-column table
-                                                            (getf ast :constraint-name))))))))))
+             (staged-constraint-change-p ast)))))
 
 (defun foreign-key-create-ddl-p (ast)
   (and (eq (getf ast :type) :create-table)
        (find :foreign-key (getf ast :constraints) :key (lambda (constraint) (getf constraint :kind)))))
-
-(defun foreign-key-add-ddl-p (ast)
-  (and (eq (getf ast :type) :alter-table)
-       (eq (getf ast :action) :add-foreign-key)))
 
 (defun foreign-key-validation-ddl-p (ast)
   (and (eq (getf ast :type) :alter-table)
@@ -57,14 +57,12 @@
        (with-write-lock
          (let ((table (lookup-sql-user-relation (getf ast :table))))
            (and table
-                (find (getf ast :constraint-name) (pg-class-foreign-keys table)
-                      :key #'pg-foreign-key-name :test #'string=))))))
+                (find-foreign-key-constraint table (getf ast :constraint-name)))))))
 
 (defun stageable-catalog-ddl-p (ast &optional (partition-p (partition-catalog-ddl-p ast)))
   (or partition-p
       (and (eq :drop-sequence (getf ast :type)) (getf ast :cascade))
       (staged-table-alteration-p ast)
-      (foreign-key-add-ddl-p ast)
       (foreign-key-validation-ddl-p ast)
       (and (member (getf ast :type) '(:create-table :drop-table :create-view :drop-view :create-index :drop-index
                                       :create-function :alter-function :drop-function :comment-function :language-acl :table-acl))
@@ -102,7 +100,6 @@ The executor rechecks the affected objects under their relation gates."
                   (and (member (getf ast :type) '(:drop-table :drop-index :drop-sequence)) (getf ast :cascade))
                   (staged-table-alteration-p ast nil)
                   (foreign-key-create-ddl-p ast)
-                  (foreign-key-add-ddl-p ast)
                   (foreign-key-validation-ddl-p ast)
                   (backend-explicit *backend*)
                   (backend-implicit-query-block *backend*)))

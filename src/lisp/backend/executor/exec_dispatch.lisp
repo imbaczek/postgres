@@ -22,8 +22,6 @@
            (ereport "25006" "cannot execute ~a in a read-only transaction"
                     (if (getf ast :revoke-p) "REVOKE" "GRANT")))
           (t (ereport "25006" "cannot execute write statement in a read-only transaction"))))
-  (when (find :add-foreign-key (getf ast :actions) :key (lambda (action) (getf action :action)))
-    (ereport "0A000" "foreign key enforcement is not available"))
   (when (and (catalog-change-p ast) (backend-role-changes *backend*))
     (ereport "0A000" "role changes cannot share a transaction with other catalog changes"))
   (when (and (catalog-change-p ast) (not stage-ddl-p)
@@ -149,7 +147,6 @@ without a change; each actual publication captures its own schema precondition."
                      (:alter-table
                       (cond ((eq stage-mode :partition) (exec-partition-alter stream ast))
                             ((eq (getf ast :action) :owner) (exec-stage-table-privileges stream ast))
-                            ((foreign-key-add-ddl-p ast) (exec-stage-add-foreign-key stream ast))
                             ((and stage-mode (eq :validate-constraint (getf ast :action)))
                              (exec-stage-validate-foreign-key stream ast))
                             (stage-mode (exec-stage-table-alteration stream ast))

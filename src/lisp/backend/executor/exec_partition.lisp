@@ -106,17 +106,17 @@ after the join when no scanned row could have satisfied it."
     (- (length (partition-descriptor-ranges (pg-class-partitioning (fourth node))))
        (length (second node)))))
 
-(defvar *dml-partition-check* nil
-  "Pre-grant generation check for parent writes and their input scans.
+(defvar *dml-admission-check* nil
+  "Pre-grant generation check for a mutation's relation set.
 A non-NIL value means that admission can still restart the statement.")
 
 (defmacro with-dml-plan-retry (&body body)
-  "Limit a partition retry to the current mutation's initial admission.
+  "Limit a plan retry to the current mutation's initial admission.
 A bound portal has already acquired its relations. Clear the check
 before evaluating expressions, applying cascades or emitting output."
   (let ((check (gensym "CHECK-")))
     `(with-partition-plan-retry (,check)
-       (let ((*dml-partition-check* #',check))
+       (let ((*dml-admission-check* #',check))
          ,@body))))
 
 (defstruct partition-target
@@ -257,7 +257,7 @@ Keep physical TIDs and row counts local to each target."
                      (push target (partition-routing-targets routing))
                      (when source-p (push target (partition-routing-sources routing))))))
             (with-catalog-read-lock
-              (when *dml-partition-check* (funcall *dml-partition-check*))
+              (when *dml-admission-check* (funcall *dml-admission-check*))
               (ensure-current-table parent)
               (cond
                 ((listp destinations)

@@ -50,19 +50,20 @@
   relations)
 
 (defun dml-foreign-key-readers (table prepared)
-  "Resolve counterpart tables and indexes before joint relation admission."
-  (let* ((type (getf prepared :dml-type))
-         (merge-actions (when (eq type :merge) (mapcar (lambda (arm) (getf arm :action)) (getf prepared :arms))))
-         (incoming (when (or (member type '(:update :delete))
-                             (intersection merge-actions '(:update :delete))
-                             (eq :update (getf (getf prepared :conflict) :action)))
-                     (referencing-foreign-keys table)))
-         (outgoing (when (case type
-                           (:delete nil)
-                           (:merge (intersection merge-actions '(:insert :update)))
-                           (otherwise t))
-                     (pg-class-foreign-keys table))))
-    (with-write-lock
+  "Read both ends of each foreign key under one catalog lock. A concurrent
+drop may retire a constraint and its referenced table in a single commit."
+  (with-write-lock
+    (let* ((type (getf prepared :dml-type))
+           (merge-actions (when (eq type :merge) (mapcar (lambda (arm) (getf arm :action)) (getf prepared :arms))))
+           (incoming (when (or (member type '(:update :delete))
+                               (intersection merge-actions '(:update :delete))
+                               (eq :update (getf (getf prepared :conflict) :action)))
+                       (referencing-foreign-keys-locked table)))
+           (outgoing (when (case type
+                             (:delete nil)
+                             (:merge (intersection merge-actions '(:insert :update)))
+                             (otherwise t))
+                       (pg-class-foreign-keys table))))
       (values (append (mapcar #'car incoming)
                       (mapcar (lambda (constraint)
                                 (find-table-by-oid (pg-foreign-key-referenced-table-oid constraint)))
@@ -96,7 +97,6 @@
                                     (expression-subquery-relations prepared)
                                     (query-cte-relations prepared)
                                     (routine-partition-readers prepared))))
-         (partitioned-p (or routing (some #'partition-scan-spec-p relations)))
          (xid (or xid (get-current-xid))))
     (when bound
       (dolist (spec relations)
@@ -110,7 +110,9 @@
                (select-relation-reader-relfilenodes relations)
                (remove (table-admission-node table) (mapcan #'catalog-relation-storage-nodes counterparts) :test #'=)
                (mapcar #'pg-index-relfilenode indexes))
-       xid (when partitioned-p *dml-partition-check*))
+       ;; Even an empty set of foreign keys can change while waiting for
+       ;; ALTER TABLE. Retry before ownership, side effects or row output.
+       xid *dml-admission-check*)
       (with-write-lock
         (dolist (counterpart counterparts) (ensure-current-table counterpart))
         (dolist (index indexes)
@@ -139,7 +141,7 @@
 (defun execute-admitted-dml (prepared function table relfilenode xid relations domain)
   ;; Target scans and unique probes repeatedly check the same XIDs.
   ;; Keep the cache on the stack even for a single-row statement.
-  (let* ((*dml-partition-check* nil)
+  (let* ((*dml-admission-check* nil)
          (*active-dml-target-oids* (cons (pg-class-oid table) *active-dml-target-oids*))
          (cache (when (and (null *clog-terminal-status-cache*)
                            (member (getf prepared :dml-type) '(:update :delete :merge)))
@@ -175,7 +177,7 @@
       (register-dml-subquery-relations prepared)
     (flet ((execute ()
              (execute-admitted-dml prepared function table relfilenode xid relations domain)))
-      (if (and *dml-partition-check* (not (getf prepared :copy-from-p))
+      (if (and *dml-admission-check* (not (getf prepared :copy-from-p))
                (fresh-partition-snapshot-p relations *partition-routing*))
           (with-statement-snapshot (snap (lambda (token) (statement-start token nil)))
             (execute))

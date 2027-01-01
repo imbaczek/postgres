@@ -116,8 +116,8 @@
 
 (defun catalog-transaction-prepare-live-tables (transaction database view)
   "Reuse admitted table descriptors for derived metadata and index membership changes.
-Row array changes rebase on the live descriptor. Reloptions and privilege changes retain
-the relation gate and require the prepared heap generation to match before reuse."
+Row array changes rebase on the live descriptor. Locked metadata edits
+keep the relation gate and require an unchanged heap generation."
   (let ((updates nil)
         (staged (catalog-transaction-names transaction))
         (tables (database-tables view)))
@@ -141,6 +141,7 @@ the relation gate and require the prepared heap generation to match before reuse
 Until then readers continue to see the committed fields."
   (setf (pg-class-owner prior) (pg-class-owner prepared)
         (pg-class-acl prior) (pg-class-acl prepared)
+        (pg-class-foreign-keys prior) (pg-class-foreign-keys prepared)
         (pg-class-indexes prior) (pg-class-indexes prepared)
         (pg-class-row-array-name prior) (pg-class-row-array-name prepared)
         (pg-class-autovacuum-options prior) (pg-class-autovacuum-options prepared)

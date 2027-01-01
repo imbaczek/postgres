@@ -170,13 +170,14 @@
         replacement))))
 
 (defun table-alteration-action-pass (action)
-  "Use PostgreSQL's ALTER TABLE catalog pass order for column actions."
+  "Order supported ALTER TABLE actions as in ATController, with drops first."
   (case (getf action :action)
-    ((:drop-column :drop-not-null :drop-default) 0)
+    ((:drop-column :drop-constraint :drop-not-null :drop-default) 0)
     (:add-column 1)
     (:set-not-null 2)
     (:set-default 3)
-    ((:set-autovacuum-options :reset-autovacuum-options) 4)
+    (:add-foreign-key 4)
+    ((:set-autovacuum-options :reset-autovacuum-options) 5)
     (otherwise
      (ereport "0A000" "unsupported action in a multi-action ALTER TABLE"))))
 
@@ -250,28 +251,52 @@
           (substitute renamed constraint (pg-class-foreign-keys table)))
     replacement))
 
+(defun foreign-key-drop-parent (constraint)
+  "Resolve the current referenced table again after waiting for its storage gate."
+  (or (find-table-by-oid (pg-foreign-key-referenced-table-oid constraint))
+      (ereport "40001" "referenced table changed while dropping a foreign key")))
+
+(defun prepare-staged-constraint-change (transaction table ast)
+  "Check both trigger relations before retiring a foreign key. Its parent
+needs the same gate as the child until commit, including for NOT VALID."
+  (let* ((name (getf ast :constraint-name))
+         (constraint (find-foreign-key-constraint table name)))
+    (cond
+      ((not constraint)
+       (unless (and (getf ast :constraint-if-exists)
+                    (not (table-constraint-name-used-p table name nil)))
+         (prepare-staged-not-null-constraint-change transaction table ast)))
+      ((eq (getf ast :action) :rename-constraint)
+       (prepare-staged-foreign-key-rename transaction table constraint (getf ast :new-name)))
+      (t
+       (unless (eql (pg-class-oid table) (pg-foreign-key-referenced-table-oid constraint))
+         (let ((parent (foreign-key-drop-parent constraint)))
+           (unless (transaction-held-relation-lock-p (pg-class-relfilenode parent) *backend*)
+             (ereport "40001" "referenced table changed while dropping a foreign key"))
+           (check-table-not-in-use parent "ALTER TABLE")
+           (check-no-pending-foreign-key-events parent :trigger-only-p t)
+           (catalog-transaction-observe-table transaction parent)))
+       (stage-dependent-foreign-key-drops transaction (list (cons table constraint)) t table)))))
+
 (defun prepare-staged-table-actions (transaction table actions)
   "Apply catalog passes to a detached descriptor and collect final scan requirements.
-Classify the result as reloptions only when every effective edit permits reuse."
+Foreign keys and reloptions are installed on the admitted descriptor
+unless another action changes the layout. Waiting writers recheck the
+catalog generation before taking ownership, even for the first key."
   (let ((descriptor table)
         (metadata-change :reloptions)
         (validate nil)
+        (foreign-keys nil)
         (skipped nil))
     (dolist (ast actions)
-      (multiple-value-bind (replacement attnum)
+      (multiple-value-bind (replacement attnum foreign-key)
           (case (getf ast :action)
             (:add-column (prepare-staged-column-addition transaction descriptor ast))
+            (:add-foreign-key (prepare-staged-foreign-key-addition transaction descriptor ast))
             (:drop-column (prepare-staged-column-drop transaction descriptor ast))
             (:rename-column (prepare-staged-column-rename transaction descriptor ast))
-            (:rename-constraint
-             (let ((foreign-key (find (getf ast :constraint-name) (pg-class-foreign-keys descriptor)
-                                      :key #'pg-foreign-key-name :test #'string=)))
-               (if foreign-key
-                   (prepare-staged-foreign-key-rename transaction descriptor foreign-key
-                                                      (getf ast :new-name))
-                   (prepare-staged-not-null-constraint-change transaction descriptor ast))))
-            (:drop-constraint
-             (prepare-staged-not-null-constraint-change transaction descriptor ast))
+            ((:rename-constraint :drop-constraint)
+             (prepare-staged-constraint-change transaction descriptor ast))
             ((:set-not-null :drop-not-null)
              (prepare-staged-column-not-null transaction descriptor ast))
             ((:set-default :drop-default)
@@ -279,16 +304,21 @@ Classify the result as reloptions only when every effective edit permits reuse."
             ((:set-autovacuum-options :reset-autovacuum-options)
              (prepare-staged-autovacuum-options transaction descriptor ast)))
         (when attnum (pushnew attnum validate))
+        (when foreign-key (push foreign-key foreign-keys))
         (cond (replacement
-               (unless (or (eq replacement descriptor) (autovacuum-option-action-p ast))
-                 (setf metadata-change nil))
+               (when (and metadata-change (not (eq replacement descriptor))
+                          (not (autovacuum-option-action-p ast)))
+                 (setf metadata-change
+                       (and (member (getf ast :action) '(:drop-constraint :rename-constraint :add-foreign-key))
+                            (not (eq (pg-class-foreign-keys descriptor) (pg-class-foreign-keys replacement)))
+                            :foreign-key)))
                (setf descriptor replacement))
-              ((eq :add-column (getf ast :action))
-               (push (getf (getf ast :column-definition) :name) skipped)))))
+              ((member (getf ast :action) '(:add-column :drop-constraint))
+               (push ast skipped)))))
     (unless (eq descriptor table)
       (setf (pg-class-definition-revision descriptor)
             (1+ (pg-class-definition-revision table))))
-    (values descriptor (nreverse validate) (nreverse skipped) metadata-change)))
+    (values descriptor (nreverse validate) (nreverse skipped) metadata-change (nreverse foreign-keys))))
 
 (defun prepare-column-type-rewrite (transaction source ast)
   "Reserve a descriptor and index definitions for the supported conversion matrix."
@@ -465,13 +495,22 @@ Complete constraints and TOAST writes before evaluating the next row."
   (send-command-complete stream "ALTER TABLE"))
 
 (defun staged-table-alteration-lock-nodes (transaction table actions)
-  "Include tables whose expressions may be removed by a column cascade."
+  "Include referenced trigger relations and tables affected by a column cascade."
   (let ((nodes (list (pg-class-relfilenode table)))
         (database (catalog-transaction-database transaction))
         (oid (pg-class-oid table)))
     (when (find :drop-column actions :key (lambda (item) (getf item :action)))
       (setf nodes (nconc (mapcar #'pg-index-relfilenode (table-indexes table)) nodes)))
     (dolist (action actions)
+      (when (eq (getf action :action) :add-foreign-key)
+        (let ((parent (resolve-table-or-error (getf (getf action :foreign-key) :referenced-table))))
+          (require-ordinary-table parent "REFERENCES")
+          (setf nodes (nconc (catalog-relation-storage-nodes parent)
+                             (catalog-relation-storage-nodes table) nodes))))
+      (when (eq (getf action :action) :drop-constraint)
+        (let ((key (find-foreign-key-constraint table (getf action :constraint-name))))
+          (when key
+            (pushnew (pg-class-relfilenode (foreign-key-drop-parent key)) nodes))))
       (when (and (eq (getf action :action) :drop-column) (getf action :cascade))
         (let ((column (find-column table (getf action :column))))
           (when column
@@ -487,6 +526,29 @@ Complete constraints and TOAST writes before evaluating the next row."
                 (dolist (entry dependencies)
                   (pushnew (pg-class-relfilenode (first entry)) nodes))))))))
     nodes))
+
+(defun lock-staged-table-alteration (transaction table actions)
+  "Lock the known set together. DROP CONSTRAINT must use the child definition
+after the wait, as in ATExecDropConstraint. ADD can install new keys on the
+same descriptor. The child's gate now prevents further changes while taking
+any additional parent gate. Never follow a namesake."
+  (multiple-value-bind (nodes keys)
+      (with-write-lock
+        (values (staged-table-alteration-lock-nodes transaction table actions)
+                (pg-class-foreign-keys table)))
+    (acquire-transaction-relation-locks nodes)
+    (when (find :drop-constraint actions :key (lambda (item) (getf item :action)))
+      (let ((extra
+              (with-write-lock
+                (let ((current (lookup-table-by-name (pg-class-name table))))
+                  (unless (and (eq table current) (eq keys (pg-class-foreign-keys table)))
+                    (unless (and current (eql (pg-class-oid current) (pg-class-oid table))
+                                 (eql (pg-class-relfilenode current) (pg-class-relfilenode table)))
+                      (missing-sql-relation (pg-class-name table)))
+                    (setf table (require-ordinary-table current "ALTER TABLE"))
+                    (staged-table-alteration-lock-nodes transaction table actions))))))
+        (when extra (acquire-transaction-relation-locks extra)))))
+  table)
 
 (defun exec-stage-table-alteration (stream ast)
   "Retain relation admission through validation and descriptor publication."
@@ -505,9 +567,8 @@ Complete constraints and TOAST writes before evaluating the next row."
                                                '(:set-autovacuum-options :reset-autovacuum-options)))
                       actions)
          (require-ordinary-table table "ALTER TABLE"))
-       (acquire-transaction-relation-locks
-        (with-write-lock (staged-table-alteration-lock-nodes transaction table actions)))
-       (multiple-value-bind (descriptor validate skipped metadata-change)
+       (setf table (lock-staged-table-alteration transaction table actions))
+       (multiple-value-bind (descriptor validate skipped metadata-change foreign-keys)
            (with-write-catalog-locks
              (ensure-current-table table)
              (check-table-not-in-use table "ALTER TABLE")
@@ -518,6 +579,8 @@ Complete constraints and TOAST writes before evaluating the next row."
            (when validate
              (let ((*current-snapshot* (refresh-statement-snapshot)))
                (check-not-null-existing descriptor validate nil)))
+           (dolist (request foreign-keys)
+             (apply #'validate-existing-foreign-key descriptor request))
            (when (and (> (length (pg-class-columns descriptor)) (length (pg-class-columns table)))
                       (null (pg-class-toast descriptor)))
              (create-table-toast-storage descriptor t))
@@ -532,9 +595,13 @@ Complete constraints and TOAST writes before evaluating the next row."
                  (list :type :alter-table :table (pg-class-name table)
                        :action (getf action :action)
                        :autovacuum-options (copy-list (getf action :autovacuum-options)))))))
-         (dolist (name skipped)
-           (send-notice stream (format nil "column ~s already exists, skipping" name)
-                        "NOTICE" "42701"))))
+         (dolist (action skipped)
+           (if (eq (getf action :action) :drop-constraint)
+               (send-notice stream (format nil "constraint ~s of relation ~s does not exist, skipping"
+                                           (getf action :constraint-name) (pg-class-name table)))
+               (send-notice stream (format nil "column ~s already exists, skipping"
+                                           (getf (getf action :column-definition) :name))
+                            "NOTICE" "42701")))))
       ((getf ast :if-exists)
        (send-notice stream (format nil "relation ~s does not exist, skipping" reference)))
       (t (ereport "42P01" "relation ~s does not exist" reference))))

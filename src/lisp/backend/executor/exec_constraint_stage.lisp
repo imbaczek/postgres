@@ -113,55 +113,39 @@ Its children remain private until the whole hierarchy commits."
                (member (pg-foreign-key-delete-action constraint) '(:no-action :restrict :cascade :set-null :set-default)))
     (ereport "0A000" "requested foreign key options are not supported")))
 
-(defun prepare-staged-foreign-key (transaction child parent &optional definition)
-  "Hold both relation gates to transaction end for ADD or VALIDATE.
-ADD supplies DEFINITION and needs detached descriptors. Both paths release
-the catalog locks before scanning the child."
-  (acquire-transaction-relation-locks
-   (append (catalog-relation-storage-nodes child)
-           (catalog-relation-storage-nodes parent)))
-  (with-write-catalog-locks
-    (ensure-current-table child)
-    (ensure-current-table parent)
-    (when definition
-      (reject-logical-transaction-ddl-private-table (pg-class-name child)))
-    (admit-staged-foreign-key-ddl transaction)
-    (multiple-value-prog1
-        (when definition
-          (let* ((replacement (copy-pg-class child))
-                 (constraint (cook-foreign-key child parent definition (allocate-oid)))
-                 (index (find-index-by-oid (pg-foreign-key-referenced-index-oid constraint))))
-            (check-supported-foreign-key-options constraint)
-            (assign-foreign-key-trigger-oids constraint)
-            (values replacement constraint index)))
-      (catalog-transaction-observe-table transaction parent))))
+(defun install-staged-foreign-key (transaction child parent definition)
+  "Add enforcing hooks to a detached child after resolving the referenced index."
+  (catalog-transaction-observe-table transaction parent)
+  (let ((constraint (cook-foreign-key child parent definition (allocate-oid))))
+    (check-supported-foreign-key-options constraint)
+    (assign-foreign-key-trigger-oids constraint)
+    (push constraint (pg-class-foreign-keys child))
+    constraint))
 
-(defun exec-stage-add-foreign-key (stream ast)
-  "Retain both relation gates until the validating descriptor commits."
-  (let* ((transaction (begin-catalog-ddl))
-         (definition (getf ast :foreign-key))
-         (child (with-write-lock (lookup-sql-user-relation (getf ast :table)))))
-    (cond
-      (child
-       (let ((parent (with-write-lock (resolve-table-or-error (getf definition :referenced-table)))))
-         (multiple-value-bind (replacement constraint index)
-             (prepare-staged-foreign-key transaction child parent definition)
-           (when (pg-foreign-key-validated-p constraint)
-             (validate-existing-foreign-key child parent constraint index))
-           (push constraint (pg-class-foreign-keys replacement))
-           (with-write-catalog-locks
-             (catalog-transaction-stage transaction :table (pg-class-name child) replacement)))))
-      ((getf ast :if-exists)
-       (send-notice stream (format nil "relation ~s does not exist, skipping" (getf ast :table))))
-      (t (ereport "42P01" "relation ~s does not exist" (getf ast :table)))))
-  (send-command-complete stream "ALTER TABLE"))
+(defun prepare-staged-foreign-key-addition (transaction child ast)
+  "Resolve ADD against the descriptor left by earlier ALTER passes.
+Return a validation request for execution outside the catalog locks."
+  (let* ((definition (getf ast :foreign-key))
+         (parent (resolve-table-or-error (getf definition :referenced-table)))
+         (replacement (copy-pg-class child)))
+    (unless (transaction-held-relation-lock-p (pg-class-relfilenode parent) *backend*)
+      (ereport "40001" "referenced table changed while adding a foreign key"))
+    (reject-logical-transaction-ddl-private-table (pg-class-name child))
+    (admit-staged-foreign-key-ddl transaction)
+    (when (eql (pg-class-oid child) (pg-class-oid parent))
+      (setf parent replacement))
+    (let ((constraint (install-staged-foreign-key transaction replacement parent definition)))
+      (values replacement nil
+              (when (pg-foreign-key-validated-p constraint)
+                (list parent constraint
+                      (find-index-by-oid (pg-foreign-key-referenced-index-oid constraint))))))))
 
 (defun exec-stage-validate-foreign-key (stream ast)
   "Replace the constraint's validation flag only after scanning a stable pair of relations."
   (let* ((transaction (begin-catalog-ddl))
          (name (getf ast :constraint-name))
          (child (with-write-lock (resolve-table-or-error (getf ast :table))))
-         (constraint (find name (pg-class-foreign-keys child) :key #'pg-foreign-key-name :test #'string=)))
+         (constraint (find-foreign-key-constraint child name)))
     (unless constraint
       (ereport "42704" "constraint ~s of relation ~s does not exist" name (pg-class-name child)))
     (unless (pg-foreign-key-validated-p constraint)
@@ -169,7 +153,15 @@ the catalog locks before scanning the child."
           (with-write-lock
             (values (find-table-by-oid (pg-foreign-key-referenced-table-oid constraint))
                     (find-index-by-oid (pg-foreign-key-referenced-index-oid constraint))))
-        (prepare-staged-foreign-key transaction child parent)
+        (acquire-transaction-relation-locks
+         (append (catalog-relation-storage-nodes child) (catalog-relation-storage-nodes parent)))
+        (with-write-catalog-locks
+          (ensure-current-table child)
+          (ensure-current-table parent)
+          (unless (eq constraint (find-foreign-key-constraint child name))
+            (ereport "42704" "constraint ~s changed during validation" name))
+          (admit-staged-foreign-key-ddl transaction)
+          (catalog-transaction-observe-table transaction parent))
         (validate-existing-foreign-key child parent constraint index)
         (with-write-catalog-locks
           (let ((replacement (copy-pg-class child))
@@ -177,7 +169,9 @@ the catalog locks before scanning the child."
             (setf (pg-foreign-key-validated-p validated) t
                   (pg-class-foreign-keys replacement)
                   (substitute validated constraint (pg-class-foreign-keys child)))
-            (catalog-transaction-stage transaction :table (pg-class-name child) replacement))))))
+            (incf (pg-class-definition-revision replacement))
+            (catalog-transaction-stage transaction :table (pg-class-name child) replacement
+                                       :metadata-change :foreign-key))))))
   (send-command-complete stream "ALTER TABLE"))
 
 (defun stage-new-table-foreign-keys (transaction child definitions)
@@ -194,11 +188,7 @@ the catalog locks before scanning the child."
       (dolist (reference references)
         (let ((parent (cdr reference)))
           (ensure-current-table parent)
-          (catalog-transaction-observe-table transaction parent)
-          (let ((constraint (cook-foreign-key child parent (car reference) (allocate-oid))))
-            (check-supported-foreign-key-options constraint)
-            (assign-foreign-key-trigger-oids constraint)
-            (push constraint (pg-class-foreign-keys child))))))))
+          (install-staged-foreign-key transaction child parent (car reference)))))))
 
 (defun surviving-self-reference-p (constraint table attnum)
   "Check the current ALTER TABLE descriptor. A prior action may already

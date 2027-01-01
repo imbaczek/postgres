@@ -42,7 +42,7 @@
     (when (backend-maintenance-only-p *backend*)
       (check-restricted-sql-statements (list ast)))
     (when (and (backend-savepoints *backend*)
-               (not (foreign-key-rename-ddl-p ast))
+               (not (staged-constraint-change-p ast :savepoint-p t))
                (not (and (eq type :alter-table) (eq (getf ast :action) :owner)))
                (not (partition-catalog-ddl-p ast))
                (not (and (member type '(:set :reset))

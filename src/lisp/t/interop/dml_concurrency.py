@@ -1,6 +1,6 @@
-"""Controlled INSERT conflict and DELETE RETURNING comparisons with C."""
+"""Controlled writer and relation-lock comparisons with C."""
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
-from time import monotonic
+from time import monotonic, sleep
 
 from subqueries import QueryConnection
 from subqueries_concurrency import control, wait_for_lock
@@ -280,6 +280,73 @@ def opposite_lock_wait(port, native, base, socket, short_timeout, deadlock_timeo
         cleanup(peers, admin, pool, pending)
 
 
+FK_WAITERS = {
+    "parent-read": "SELECT id FROM wait_parent",
+    "child-read": "SELECT ref FROM wait_child",
+    "parent-delete": "DELETE FROM wait_parent RETURNING id",
+    "parent-update": "UPDATE wait_parent SET id=2 RETURNING id",
+    "child-insert": "INSERT INTO wait_child VALUES(2) RETURNING ref",
+    "child-update": "UPDATE wait_child SET ref=2 RETURNING ref",
+    "retire-parent": "INSERT INTO wait_child VALUES(2) RETURNING ref",
+    "late-add": "ALTER TABLE wait_child DROP CONSTRAINT fk",
+    "late-add-optional": "ALTER TABLE wait_child DROP CONSTRAINT IF EXISTS fk",
+}
+
+
+def foreign_key_drop_wait(port, native, base, socket, action, release, change="drop"):
+    ddl, waiter, admin = peers = [QueryConnection(port, "dml-fk-drop") for _ in range(3)]
+    pool = ThreadPoolExecutor(max_workers=1)
+    pending = []
+    try:
+        adding = action.startswith("late-add") or change == "add"
+        column = "ref int" if adding else "ref int CONSTRAINT fk REFERENCES wait_parent"
+        for sql in ("DROP TABLE IF EXISTS wait_child", "DROP TABLE IF EXISTS wait_parent",
+                    "CREATE TABLE wait_parent(id int PRIMARY KEY)",
+                    f"CREATE TABLE wait_child({column})",
+                    "INSERT INTO wait_parent VALUES(1)", "INSERT INTO wait_child VALUES(1)"):
+            admin.query(sql)
+        ddl.query("BEGIN")
+        if change == "replace":
+            ddl.query("ALTER TABLE wait_child DROP CONSTRAINT fk, "
+                      "ADD CONSTRAINT fk FOREIGN KEY(ref) REFERENCES wait_parent")
+        elif adding:
+            ddl.query("ALTER TABLE wait_child ADD CONSTRAINT fk FOREIGN KEY(ref) REFERENCES wait_parent")
+        else:
+            ddl.query("ALTER TABLE wait_child DROP CONSTRAINT fk")
+        if action == "retire-parent":
+            ddl.query("DROP TABLE wait_parent")
+        future = pool.submit(waiter.observe, FK_WAITERS[action])
+        pending.append((future, waiter))
+        deadline = monotonic() + 10
+        while monotonic() < deadline:
+            assert not future.done(), (action, future.result())
+            if admin.query("SELECT wait_event_type,wait_event FROM pg_stat_activity "
+                           f"WHERE pid={waiter.backend_pid}") == [["Lock", "relation"]]:
+                break
+            sleep(.01)
+        else:
+            raise AssertionError((action, "did not wait on the relation"))
+        ddl.query(release)
+        result = future.result(timeout=20)
+        if action.startswith("late-add"):
+            if release == "ROLLBACK" and action == "late-add":
+                assert result == ("error", "42704"), result
+            else:
+                assert result[0] == "rows" and result[3] == ["ALTER TABLE"], result
+            assert admin.query("SELECT conname FROM pg_constraint "
+                               "WHERE conrelid='wait_child'::regclass") == []
+            admin.query("INSERT INTO wait_child VALUES(2)")
+        elif not action.endswith("-read") and (
+                change == "replace" or (adding and release == "COMMIT")
+                or (not adding and release == "ROLLBACK")):
+            assert result == ("error", "23503"), result
+        else:
+            assert result[0] == "rows" and len(result[2]) == 1, result
+        return result, admin.query("SELECT ref FROM wait_child ORDER BY ref")
+    finally:
+        cleanup(peers, admin, pool, pending)
+
+
 def check(reference, native, base, socket):
     cases = []
     for isolation in ("rc", "rr"):
@@ -293,6 +360,14 @@ def check(reference, native, base, socket):
     cases += [(f"delete-{kind}", delete_recheck, (kind,)) for kind in ("new-version", "skip", "rr")]
     cases += [(f"delete-batch-{kind}", delete_recheck, (kind, True))
               for kind in ("new-version", "skip", "rr")]
+    cases += [(f"fk-drop-{action}-{release.lower()}", foreign_key_drop_wait, (action, release))
+              for action in FK_WAITERS for release in ("COMMIT", "ROLLBACK")]
+    cases += [(f"fk-{change}-{action}-{release.lower()}", foreign_key_drop_wait,
+               (action, release, change))
+              for change in ("add", "replace")
+              for action in ("child-read", "child-insert", "parent-delete")
+              if change == "replace" or action != "child-read"  # C ADD permits concurrent reads
+              for release in ("COMMIT", "ROLLBACK")]
     cases += [("row-lock-cancel", cancel_row_lock, ()),
                ("opposite-lock-timeout", opposite_lock_wait, (True,)),
                ("opposite-lock-deadlock", opposite_lock_wait, (False,)),
