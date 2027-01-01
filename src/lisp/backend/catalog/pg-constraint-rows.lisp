@@ -39,10 +39,15 @@ in declaration order and the original column, check, foreign key or index."
     (:no-action no-action) (:restrict "RESTRICT") (:cascade "CASCADE")
     (:set-null "SET NULL") (:set-default "SET DEFAULT")))
 
-(defun sql-table-constraint-rows ()
-  "Snapshot the table constraints visible to this catalog transaction."
+(defun sql-constraint-rows ()
+  "Snapshot installed domain checks and transaction-visible table constraints."
   (with-write-lock
     (let ((rows nil) (space (char-code #\Space)))
+      (loop with schema = (sql-namespace-oid "information_schema")
+            for (oid domain name) in +information-domain-checks+
+            do (push (vector oid name schema (char-code #\c) nil nil t t 0 0 0 space space space
+                             +null+ +null+ nil 0 t 0 nil domain)
+                     rows))
       (flet ((action-code (action)
                (char-code (ecase action (:no-action #\a) (:restrict #\r) (:cascade #\c)
                                  (:set-null #\n) (:set-default #\d))))
@@ -69,7 +74,7 @@ in declaration order and the original column, check, foreign key or index."
                                space)
                            (attnum-array columns)
                            (if key (attnum-array (pg-foreign-key-referenced-columns object)) +null+)
-                           nil 0 t 0 (or key (not (null indexed))))
+                           nil 0 t 0 (or key (not (null indexed))) 0)
                    rows)))))
       (sort rows #'< :key (lambda (row) (svref row 0))))))
 
@@ -100,6 +105,10 @@ in declaration order and the original column, check, foreign key or index."
         (write-string " NOT VALID" stream)))))
 
 (defun sql-get-constraint-definition (oid &optional pretty)
+  (let ((domain (assoc oid +information-domain-checks+)))
+    (when domain
+      (return-from sql-get-constraint-definition
+        (format nil "CHECK (~a)" (if pretty (fifth domain) (fourth domain))))))
   (with-write-lock
     (catalog-map-visible-relations
      (lambda (name table)

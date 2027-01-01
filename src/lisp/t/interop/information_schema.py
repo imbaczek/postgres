@@ -53,6 +53,8 @@ def reflection(run):
     assert run("SELECT * FROM information_schema.element_types WHERE object_schema='public' "
                "AND object_name='reflect_base' ORDER BY collection_type_identifier")
     assert run("SELECT * FROM information_schema.sequences WHERE sequence_name='reflect_seq'")
+    assert run("SELECT conname,contypid FROM pg_constraint WHERE conrelid='reflect_base'::regclass "
+               "ORDER BY conname")
     assert run(FOREIGN_KEYS) == [
         ["reflect_ref", "reflect_detail", "tag", "1", "2", "reflect_base", "sku", "CASCADE", "SET NULL"],
         ["reflect_ref", "reflect_detail", "ref", "2", "1", "reflect_base", "id", "CASCADE", "SET NULL"],
@@ -70,6 +72,14 @@ def reflection(run):
 def check_schemas(run):
     assert run("SELECT * FROM information_schema.information_schema_catalog_name")
     assert run("SELECT * FROM information_schema.domains ORDER BY domain_name")
+    assert len(run("SELECT * FROM information_schema.domain_constraints ORDER BY constraint_name")) == 2
+    assert len(run("SELECT * FROM information_schema.domain_udt_usage ORDER BY domain_name")) == 5
+    assert len(run("SELECT * FROM information_schema.check_constraints "
+                   "WHERE constraint_schema='information_schema' ORDER BY constraint_name")) == 2
+    assert len(run("SELECT c.oid,conname,connamespace,contype,condeferrable,condeferred,"
+                   "conenforced,convalidated,conrelid,conindid,contypid,conislocal,coninhcount,"
+                   "connoinherit,conkey,pg_get_constraintdef(c.oid),pg_get_constraintdef(c.oid,true) "
+                   "FROM pg_constraint c WHERE contypid<>0 ORDER BY c.oid")) == 2
     assert run("SELECT pg_collation_for(table_type),pg_collation_for(table_name),"
                "pg_collation_for(is_insertable_into) FROM information_schema.tables "
                "WHERE table_schema='information_schema' AND table_name='tables'")
@@ -82,7 +92,7 @@ def check_schemas(run):
     names = ("'tables','columns','key_column_usage','sequences','check_constraints','views',"
              "'element_types','referential_constraints','table_constraints','constraint_column_usage',"
              "'constraint_table_usage','enabled_roles','collations','character_sets','schemata',"
-             "'information_schema_catalog_name','domains'")
+             "'information_schema_catalog_name','domains','domain_constraints','domain_udt_usage'")
     assert run("SELECT * FROM information_schema.columns WHERE table_schema='information_schema' "
                f"AND table_name IN ({names}) ORDER BY table_name,ordinal_position")
     assert run("SELECT n.nspname,c.relname,c.relkind,c.relnatts,a.attnum,a.attname,"
@@ -91,7 +101,7 @@ def check_schemas(run):
                "JOIN pg_attribute a ON c.oid=a.attrelid WHERE n.nspname='information_schema' "
                f"AND c.relname IN ({names}) ORDER BY c.relname,a.attnum")
     assert run("SELECT typname,oid::regtype,typlen,typalign,typstorage,typcollation,typelem::regtype,"
-               "typarray::regtype,typcategory,typtype,typbasetype::regtype,typtypmod,typnotnull,"
+               "typarray::regtype,typcategory,typtype,typbasetype::regtype,typtypmod,typnotnull,typdefault,"
                "pg_type_is_visible(oid) FROM pg_type WHERE typnamespace='information_schema'::regnamespace "
                "AND (typtype='d' OR typname IN ('_cardinal_number','_character_data','_time_stamp',"
                "'_yes_or_no','_sql_identifier')) ORDER BY typname")

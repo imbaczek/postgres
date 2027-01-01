@@ -73,7 +73,7 @@
   "Describe the installed SQL-standard domains. This is metadata only.
 No domain creation or general domain assignment coercion is implied."
   (loop with db = (sql-current-database)
-        for (nil name type typmod) in +information-schema-domains+
+        for (nil name type typmod nil default) in +information-schema-domains+
         collect
         (multiple-value-bind (chars octets) (information-character-lengths type typmod)
           (multiple-value-bind (precision radix scale) (information-number-precision type typmod)
@@ -82,7 +82,7 @@ No domain creation or general domain assignment coercion is implied."
               (vector db "information_schema" name (sql-format-type-name type +null+)
                       chars octets +null+ +null+ +null+ catalog namespace collation
                       precision radix scale (information-time-precision type typmod)
-                      +null+ +null+ (if (eq type :timestamptz) "CURRENT_TIMESTAMP(2)" +null+)
+                      +null+ +null+ (or default +null+)
                       db "pg_catalog" (sql-type-catalog-name type)
                       +null+ +null+ +null+ +null+ "1"))))))
 

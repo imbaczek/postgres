@@ -9,8 +9,16 @@
   '((12477 "cardinal_number" :int4 -1 12476)
     (12480 "character_data" :varchar -1 12479)
     (12482 "sql_identifier" :name -1 12481)
-    (12488 "time_stamp" :timestamptz 2 12487)
+    (12488 "time_stamp" :timestamptz 2 12487 "CURRENT_TIMESTAMP(2)")
     (12490 "yes_or_no" :varchar 7 12489)))
+
+(defparameter +information-domain-checks+
+  ;; Constraint OID, domain OID, name, regular and pretty check expressions.
+  ;; These fixed bootstrap domains have no user-defined expression tree.
+  '((12478 12477 "cardinal_number_domain_check" "(VALUE >= 0)" "VALUE >= 0")
+    (12491 12490 "yes_or_no_check"
+     "((VALUE)::text = ANY ((ARRAY['YES'::character varying, 'NO'::character varying])::text[]))"
+     "VALUE::text = ANY (ARRAY['YES'::character varying, 'NO'::character varying]::text[])")))
 
 (defun information-field-domain (type typmod)
   "Each supported domain has a distinct base type and typmod pair."
@@ -42,6 +50,13 @@
      ("user_defined_type_catalog" :name) ("user_defined_type_schema" :name)
      ("user_defined_type_name" :name) ("is_insertable_into" :varchar 7) ("is_typed" :varchar 7)
      ("commit_action" :varchar))
+    (12566 "domain_constraints" information-domain-constraints-rows
+     ("constraint_catalog" :name) ("constraint_schema" :name) ("constraint_name" :name)
+     ("domain_catalog" :name) ("domain_schema" :name) ("domain_name" :name)
+     ("is_deferrable" :varchar 7) ("initially_deferred" :varchar 7))
+    (12571 "domain_udt_usage" information-domain-udt-usage-rows
+     ("udt_catalog" :name) ("udt_schema" :name) ("udt_name" :name)
+     ("domain_catalog" :name) ("domain_schema" :name) ("domain_name" :name))
     (12575 "domains" information-domains-rows
      ("domain_catalog" :name) ("domain_schema" :name) ("domain_name" :name) ("data_type" :varchar)
      ("character_maximum_length" :int4) ("character_octet_length" :int4)

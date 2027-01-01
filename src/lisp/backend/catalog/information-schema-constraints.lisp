@@ -53,6 +53,9 @@ table for a foreign key. Key column usage names the referencing table."
                       (make-hash-table :test #'eql)))
            (rows nil))
       (when (and relation (not selected)) (return-from information-constraint-rows nil))
+      (when (and (eq view :checks) (information-has-role-p access +bootstrap-role-oid+))
+        (loop for (nil nil name clause) in +information-domain-checks+
+              do (push (vector db "information_schema" name clause) rows)))
       (flet ((collect-objects (kind key map)
                (when map
                  (catalog-map-visible-relations
@@ -119,6 +122,21 @@ table for a foreign key. Key column usage names the referencing table."
 
 (defun information-check-constraints-rows ()
   (information-constraint-rows :checks))
+
+(defun information-domain-constraints-rows ()
+  "PUBLIC has USAGE on all five installed domains, including the two with checks."
+  (loop with db = (sql-current-database)
+        for (nil domain name) in +information-domain-checks+
+        collect (vector db "information_schema" name db "information_schema"
+                        (second (information-domain-by-oid domain)) "NO" "NO")))
+
+(defun information-domain-udt-usage-rows ()
+  "This view checks membership in the base type's owner role, not domain USAGE."
+  (with-write-lock
+    (when (information-has-role-p (information-role-access) +bootstrap-role-oid+)
+      (loop with db = (sql-current-database)
+            for (nil name type) in +information-schema-domains+
+            collect (vector db "pg_catalog" (sql-type-catalog-name type) db "information_schema" name)))))
 
 (defun information-key-column-usage-rows (&optional schema relation)
   (information-constraint-rows :keys schema relation))

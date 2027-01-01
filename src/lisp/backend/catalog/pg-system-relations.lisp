@@ -423,7 +423,7 @@ and per-shard rows append these fields to different identifying columns."
                                           ("typcategory" :char t 8) ("typispreferred" :bool t 9)
                                           ("typtype" :char t 7) ("typnotnull" :bool t 25)
                                           ("typbasetype" :oid t 26) ("typtypmod" :int4 t 27)
-                                          ("typdelim" :char t 11)))
+                                          ("typdelim" :char t 11) ("typdefault" :text nil 31)))
    (make-sql-system-relation-descriptor 3501 "pg_enum" #\r 'sql-empty-feature-catalog-rows
                                         '(("oid" :oid t 1) ("enumtypid" :oid t 2)
                                           ("enumsortorder" :float4 t 3) ("enumlabel" :name t 4)))
@@ -438,7 +438,7 @@ and per-shard rows append these fields to different identifying columns."
                                           ("indpred" :pg-node-tree nil 21) ("indnatts" :int2 t 3)
                                           ("indclass" :oidvector t 18) ("indcollation" :oidvector t 17)
                                           ("indoption" :int2vector t 19) ("indexprs" :pg-node-tree nil 20)))
-   (make-sql-system-relation-descriptor 2606 "pg_constraint" #\r 'sql-table-constraint-rows
+   (make-sql-system-relation-descriptor 2606 "pg_constraint" #\r 'sql-constraint-rows
                                         '(("oid" :oid t 1) ("conname" :name t 2)
                                           ("connamespace" :oid t 3) ("contype" :char t 4)
                                           ("condeferrable" :bool t 5) ("condeferred" :bool t 6)
@@ -449,7 +449,7 @@ and per-shard rows append these fields to different identifying columns."
                                           ("conkey" :int2-array nil 21) ("confkey" :int2-array nil 22)
                                           ("conperiod" :bool t 20) ("conparentid" :oid t 12)
                                           ("conislocal" :bool t 17) ("coninhcount" :int2 t 18)
-                                          ("connoinherit" :bool t 19)))
+                                          ("connoinherit" :bool t 19) ("contypid" :oid t 10)))
    (make-sql-system-relation-descriptor 2615 "pg_namespace" #\r 'sql-namespace-rows
                                         '(("oid" :oid t 1) ("nspname" :name t 2)
                                           ("nspowner" :oid t 3) ("nspacl" :aclitem-array nil 4)))

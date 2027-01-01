@@ -189,22 +189,22 @@
 
 (defun sql-type-row (oid name namespace length align storage collation category kind
                      &key (relation 0) (element 0) (array 0) (owner +bootstrap-role-oid+)
-                       preferred-p (base 0) (typmod -1))
+                       preferred-p (base 0) (typmod -1) default)
   "Keep catalog layout identical across scalar, composite, domain and array types."
   (vector oid name namespace length (char-code align) (char-code storage) collation
           relation element array owner +null+ (char-code category) preferred-p
           (char-code kind) nil base typmod
           ;; All installed element types use pg_type.h's default delimiter.
-          (char-code #\,)))
+          (char-code #\,) (or default +null+)))
 
 (defun information-domain-type-rows ()
   (let ((schema (sql-namespace-oid "information_schema")))
-    (loop for (oid name type typmod array) in +information-schema-domains+
+    (loop for (oid name type typmod array default) in +information-schema-domains+
           for collation = (sql-system-field-collation-oid type)
           collect (sql-type-row oid name schema (sql-expression-type-length type)
                                 (sql-type-alignment-code type) (sql-type-storage-code type)
                                 collation (sql-type-catalog-category type) #\d
-                                :array array :base (type-oid type) :typmod typmod)
+                                :array array :base (type-oid type) :typmod typmod :default default)
           collect (sql-type-row array (concatenate 'string "_" name) schema -1
                                 (sql-type-alignment-code (sql-array-type type))
                                 #\x collation #\A #\b :element oid))))

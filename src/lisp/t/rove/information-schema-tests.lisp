@@ -50,6 +50,22 @@
 (rove:deftest information-columns-describe-typmods-and-ordinals
     (unit-check-property 'information-column-metadata :seed 3614))
 
+(rove:deftest installed-domain-usage-does-not-imply-role-membership
+    ;; C grants USAGE on the five domains to PUBLIC. The related views
+    ;; that check the owner role have a narrower audience.
+    (with-test-catalog (db)
+      (flet ((counts ()
+               (list (length (information-domains-rows))
+                     (length (information-domain-constraints-rows))
+                     (length (information-domain-udt-usage-rows))
+                     (count "information_schema" (information-check-constraints-rows)
+                            :key (lambda (row) (svref row 1)) :test #'equal))))
+        (rove:ok (equal '(5 2 5 2) (counts)))
+        (setf (gethash "domain_reader" (catalog-roles *catalog*))
+              (make-pg-role :oid 17001 :name "domain_reader")
+              (backend-startup-user *backend*) "domain_reader")
+        (rove:ok (equal '(5 2 0 0) (counts))))))
+
 (rove:deftest information-schema-follows-owner-and-data-rights
     (unit-check-property 'information-relation-rights :seed 3615))
 
