@@ -568,6 +568,11 @@ any additional parent gate. Never follow a namesake."
                       actions)
          (require-ordinary-table table "ALTER TABLE"))
        (setf table (lock-staged-table-alteration transaction table actions))
+       ;; A concurrent ADD can turn an unknown name into a CHECK or
+       ;; index-backed constraint. Keep the table gate while changing route.
+       (when (and (single-constraint-drop-p ast)
+                  (not (staged-constraint-change-p ast)))
+         (invoke-restart 'publish-constraint-drop))
        (multiple-value-bind (descriptor validate skipped metadata-change foreign-keys)
            (with-write-catalog-locks
              (ensure-current-table table)

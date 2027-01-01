@@ -80,6 +80,20 @@ row with some NULL fields can fail both row tests."
            (if negator (list* :binop negator (cddr term))
                (list :not term :type :bool :typmod -1))))))
 
+(defun fold-inference-operators (term)
+  "Fold constant arithmetic even within a comparison with a column.
+Only descend into strict operators. CASE and COALESCE decide which of
+their arguments are evaluated. Never run a stored function in a proof."
+  (if (and (consp term) (member (first term) '(:binop :unary :cast)))
+      (let ((changed nil))
+        (flet ((fold (operand)
+                 (let ((result (fold-inference-operators operand)))
+                   (unless (eq result operand) (setf changed t))
+                   result)))
+          (let ((copy (map-local-expression-operands #'fold term)))
+            (fold-window-key-constant (if changed copy term) t))))
+      term))
+
 (defun inference-predicate-atom (term invert)
   "Fold immutable Boolean literals only. An explicit NULL may still prove
 a scalar IS NOT NULL, but FALSE and NULL are distinct predicates."
@@ -96,39 +110,53 @@ a scalar IS NOT NULL, but FALSE and NULL are distinct predicates."
 
 (defun inference-predicate (expression)
   "Simplify the whole inference WHERE before splitting it into conjuncts.
-As in prepqual.c, a false or NULL conjunct defeats the whole proof.
-Preserve the original tree for deparsing and fingerprinting."
-  (labels ((combine (and-p left right original)
-             (cond ((and (eq (first left) :bool) (eq (first right) :bool))
-                    (list :bool (if and-p (sql-3val-and (second left) (second right))
-                                    (sql-3val-or (second left) (second right)))
-                          :type :bool :typmod -1))
-                   ((eq (first left) :bool)
-                    (if (eq and-p (true-p (second left))) right
-                        (list :bool (not and-p) :type :bool :typmod -1)))
-                   ((eq (first right) :bool) (combine and-p right left original))
-                   (t
-                    (let ((op (if and-p :and :or)))
-                      (if (and (eq (first original) op) (eq (second original) left)
-                               (eq (third original) right))
-                          original
-                          (list* op left right (cdddr original)))))))
-           (walk (term invert)
-             (case (first term)
-               (:not (walk (second term) (not invert)))
-               ((:and :or)
-                (combine (not (eq invert (eq (first term) :and)))
-                         (walk (second term) invert) (walk (third term) invert) term))
-               (otherwise (inference-predicate-atom term invert)))))
-    (when expression
-      (let ((predicate (walk (inference-proof-expression expression) nil)))
-        (unless (and (eq (first predicate) :bool) (true-p (second predicate))) predicate)))))
+clauses.c short-circuits constant TRUE and FALSE in input order. NULL
+does not stop folding. Only then can prepqual.c drop a NULL disjunct
+or reduce a conjunction containing NULL to FALSE."
+  (let ((prune-nulls nil))
+    (labels ((combine (op left right term pruning-p)
+               (let ((and-p (eq op :and)))
+                 (cond ((and (eq (first left) :bool) (eq (first right) :bool))
+                        (list :bool (if and-p (sql-3val-and (second left) (second right))
+                                        (sql-3val-or (second left) (second right)))
+                              :type :bool :typmod -1))
+                       ((eq (first right) :bool) (combine op right left term pruning-p))
+                       ((and (eq (first left) :bool)
+                             (or pruning-p (not (eq (second left) +null+))))
+                        (if (eq and-p (true-p (second left))) right
+                            (list :bool (not and-p) :type :bool :typmod -1)))
+                       (t
+                        (when (eq (first left) :bool) (setf prune-nulls t))
+                        (if (and (eq (first term) op) (eq (second term) left) (eq (third term) right))
+                            term
+                            (list* op left right (cdddr term)))))))
+             (walk (term invert pruning-p)
+               (case (first term)
+                 ((:and :or)
+                  (let* ((op (if invert (if (eq (first term) :and) :or :and) (first term)))
+                         (left (walk (second term) invert pruning-p)))
+                    (if (and (eq (first left) :bool) (eq (second left) (eq op :or)))
+                        left
+                        (combine op left (walk (third term) invert pruning-p) term pruning-p))))
+                 (:not (if pruning-p term (walk (second term) (not invert) nil)))
+                 (otherwise
+                  (if pruning-p term (inference-predicate-atom (fold-inference-operators term) invert))))))
+      (when expression
+        (let ((predicate (walk (inference-proof-expression expression) nil nil)))
+          (when prune-nulls (setf predicate (walk predicate nil t)))
+          (unless (and (eq (first predicate) :bool) (true-p (second predicate))) predicate))))))
+
+(defun inference-key-expression (key)
+  "Fold constant operands on both sides of expression index inference.
+Integer keys in a mixed index are attribute numbers."
+  (if (integerp key) key
+      (fold-inference-operators (inference-proof-expression key))))
 
 (defun inference-proof-elements (inference)
   (if (every (lambda (item) (eq (caar item) :col)) inference)
       inference
       (loop for element in inference
-            collect (cons (inference-proof-expression (first element)) (rest element)))))
+            collect (cons (inference-key-expression (first element)) (rest element)))))
 
 (defun inference-element-matches-key-p (table element key override)
   "All restrictions of one inference element must hold for the same key."
@@ -144,7 +172,7 @@ Preserve the original tree for deparsing and fingerprinting."
   "Compare key sets in both directions. Repetition and INCLUDE columns do not
 count. The inference WHERE proves the stored predicate, never filters a row."
   (let ((keys (if (pg-index-expression-keys index)
-                  (mapcar #'inference-proof-expression (index-key-specifications index))
+                  (mapcar #'inference-key-expression (index-key-specifications index))
                   (pg-index-columns index))))
     (and (loop for element in inference
                always (loop for key in keys

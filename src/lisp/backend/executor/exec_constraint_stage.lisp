@@ -245,5 +245,8 @@ DESCRIPTOR holds unpublished changes from the current ALTER TABLE action."
                              (pg-class-foreign-keys current)))
             (if local-p
                 (setf descriptor replacement)
-                (catalog-transaction-stage transaction :table (pg-class-name current) replacement)))))))
+                (progn
+                  (incf (pg-class-definition-revision replacement))
+                  (catalog-transaction-stage transaction :table (pg-class-name current) replacement
+                                             :metadata-change :foreign-key))))))))
   descriptor)

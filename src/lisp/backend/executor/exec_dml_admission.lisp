@@ -64,13 +64,20 @@ drop may retire a constraint and its referenced table in a single commit."
                              (:merge (intersection merge-actions '(:insert :update)))
                              (otherwise t))
                        (pg-class-foreign-keys table))))
-      (values (append (mapcar #'car incoming)
-                      (mapcar (lambda (constraint)
-                                (find-table-by-oid (pg-foreign-key-referenced-table-oid constraint)))
-                              outgoing))
-              (mapcar (lambda (constraint)
-                        (find-index-by-oid (pg-foreign-key-referenced-index-oid constraint)))
-                      (append outgoing (mapcar #'cdr incoming)))))))
+      (flet ((retired ()
+               ;; A stale plan can lose its referenced object before we
+               ;; even have a complete set for the pre-grant check.
+               (when *dml-admission-check* (funcall *dml-admission-check*))
+               (ereport "40001" "foreign key target changed during write admission")))
+        (values (append (mapcar #'car incoming)
+                        (mapcar (lambda (constraint)
+                                  (or (find-table-by-oid (pg-foreign-key-referenced-table-oid constraint))
+                                      (retired)))
+                                outgoing))
+                (mapcar (lambda (constraint)
+                          (or (find-index-by-oid (pg-foreign-key-referenced-index-oid constraint))
+                              (retired)))
+                        (append outgoing (mapcar #'cdr incoming))))))))
 
 (defun register-dml-subquery-relations (prepared &optional xid)
   ;; Admit the target write and every source read together. Registering the target

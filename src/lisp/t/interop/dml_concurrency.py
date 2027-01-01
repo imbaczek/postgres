@@ -293,6 +293,43 @@ FK_WAITERS = {
 }
 
 
+def expect_relation_wait(admin, future, connection, action, event="relation"):
+    deadline = monotonic() + 10
+    while monotonic() < deadline:
+        assert not future.done(), (action, future.result())
+        if admin.query("SELECT wait_event_type,wait_event FROM pg_stat_activity "
+                       f"WHERE pid={connection.backend_pid}") == [["Lock", event]]:
+            return
+        sleep(.01)
+    raise AssertionError((action, "did not wait on the relation"))
+
+
+def added_constraint_wait(port, native, base, socket, definition, optional):
+    holder, ddl, waiter, admin = peers = [QueryConnection(port, "dml-constraint") for _ in range(4)]
+    pool = ThreadPoolExecutor(max_workers=2)
+    pending = []
+    try:
+        reset(admin, [])
+        holder.query("BEGIN")
+        holder.query("INSERT INTO dml_concurrent VALUES(1,1)")
+        for connection, change in (
+                (ddl, "ADD CONSTRAINT chosen " + definition),
+                (waiter, "DROP CONSTRAINT " + ("IF EXISTS " if optional else "") + "chosen")):
+            future = pool.submit(connection.observe, "ALTER TABLE dml_concurrent " + change)
+            pending.append((future, connection))
+            event = "transactionid" if native and connection is ddl else "relation"
+            expect_relation_wait(admin, future, connection, change, event)
+        holder.query("COMMIT")
+        outcomes = [future.result(timeout=20) for future, _ in pending]
+        remaining = admin.query("SELECT conname FROM pg_constraint WHERE "
+                                "conrelid='dml_concurrent'::regclass AND conname='chosen'")
+        assert all(result[0] == "rows" for result in outcomes) and not remaining, (outcomes, remaining)
+        admin.query("INSERT INTO dml_concurrent VALUES(2,1),(3,-1)")
+        return outcomes, rows(admin)
+    finally:
+        cleanup(peers, admin, pool, pending)
+
+
 def foreign_key_drop_wait(port, native, base, socket, action, release, change="drop"):
     ddl, waiter, admin = peers = [QueryConnection(port, "dml-fk-drop") for _ in range(3)]
     pool = ThreadPoolExecutor(max_workers=1)
@@ -306,7 +343,9 @@ def foreign_key_drop_wait(port, native, base, socket, action, release, change="d
                     "INSERT INTO wait_parent VALUES(1)", "INSERT INTO wait_child VALUES(1)"):
             admin.query(sql)
         ddl.query("BEGIN")
-        if change == "replace":
+        if change == "cascade":
+            ddl.query("DROP TABLE wait_parent CASCADE")
+        elif change == "replace":
             ddl.query("ALTER TABLE wait_child DROP CONSTRAINT fk, "
                       "ADD CONSTRAINT fk FOREIGN KEY(ref) REFERENCES wait_parent")
         elif adding:
@@ -317,15 +356,7 @@ def foreign_key_drop_wait(port, native, base, socket, action, release, change="d
             ddl.query("DROP TABLE wait_parent")
         future = pool.submit(waiter.observe, FK_WAITERS[action])
         pending.append((future, waiter))
-        deadline = monotonic() + 10
-        while monotonic() < deadline:
-            assert not future.done(), (action, future.result())
-            if admin.query("SELECT wait_event_type,wait_event FROM pg_stat_activity "
-                           f"WHERE pid={waiter.backend_pid}") == [["Lock", "relation"]]:
-                break
-            sleep(.01)
-        else:
-            raise AssertionError((action, "did not wait on the relation"))
+        expect_relation_wait(admin, future, waiter, action)
         ddl.query(release)
         result = future.result(timeout=20)
         if action.startswith("late-add"):
@@ -368,6 +399,12 @@ def check(reference, native, base, socket):
               for action in ("child-read", "child-insert", "parent-delete")
               if change == "replace" or action != "child-read"  # C ADD permits concurrent reads
               for release in ("COMMIT", "ROLLBACK")]
+    cases += [(f"fk-cascade-{action}-{release.lower()}", foreign_key_drop_wait,
+               (action, release, "cascade"))
+              for action in ("child-read", "child-insert") for release in ("COMMIT", "ROLLBACK")]
+    cases += [(f"constraint-wait-{kind}-{optional}", added_constraint_wait, (definition, optional))
+              for kind, definition in (("check", "CHECK (v>0)"), ("unique", "UNIQUE(v)"))
+              for optional in (False, True)]
     cases += [("row-lock-cancel", cancel_row_lock, ()),
                ("opposite-lock-timeout", opposite_lock_wait, (True,)),
                ("opposite-lock-deadlock", opposite_lock_wait, (False,)),

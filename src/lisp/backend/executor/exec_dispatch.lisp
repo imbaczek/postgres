@@ -64,6 +64,15 @@ gates first. Stage that one change using the original object identities."
         (:alter-index (exec-partition-index-rename stream ast target)))
       nil)))
 
+(defun execute-pending-constraint-drop (stream ast standalone-p)
+  "Keep the transaction's relation gate across a switch to final DDL.
+Only standalone statements can publish a CHECK or unique index this way."
+  (restart-case (progn (exec-stage-table-alteration stream ast) nil)
+    (publish-constraint-drop ()
+      (check-statement-transaction-admission ast nil)
+      (unless standalone-p (ereport "0A000" "this constraint drop cannot be staged"))
+      (execute-final-ddl stream ast (lambda () (exec-alter-table stream ast))))))
+
 (defun execute-in-transaction-body (stream ast stage-mode require-staged-ddl-p)
   "Execute AST and collect DDL replies through transaction completion.
 Replicated DDL gets a short subscriber preflight even if execution returns
@@ -152,9 +161,12 @@ without a change; each actual publication captures its own schema precondition."
                             (stage-mode (exec-stage-table-alteration stream ast))
                             (t (exec-alter-table stream ast))))
                      (t (ereport "0A000" "unsupported statement")))))
-            (if (and (ddl-p ast) (not stage-mode))
-                (setf logical-ddl-responses (execute-final-ddl stream ast #'execute-body))
-                (execute-body)))
+            (cond ((and (eq stage-mode :staged) (single-constraint-drop-p ast))
+                   (setf logical-ddl-responses
+                         (execute-pending-constraint-drop stream ast (and implicit (not require-staged-ddl-p)))))
+                  ((and (ddl-p ast) (not stage-mode))
+                   (setf logical-ddl-responses (execute-final-ddl stream ast #'execute-body)))
+                  (t (execute-body))))
         (error (e)
           (if (or (fatal-error-p e) (backend-final-ddl-committed-p *backend*))
               (error e)
@@ -200,6 +212,7 @@ without a change; each actual publication captures its own schema precondition."
   (let ((stage-mode (catalog-ddl-mode ast)))
     (flet ((execute ()
              (execute-in-transaction-body stream ast stage-mode require-staged-ddl-p)))
-      (if (and (not require-staged-ddl-p) (ddl-p ast) (not stage-mode))
+      (if (and (not require-staged-ddl-p) (ddl-p ast)
+               (or (not stage-mode) (and (eq stage-mode :staged) (single-constraint-drop-p ast))))
           (call-with-prepared-final-ddl #'execute)
           (execute)))))

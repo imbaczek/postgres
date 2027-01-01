@@ -297,6 +297,26 @@
     (unit-check-property 'foreign-key-drop-admits-both-tables)
   (unit-check-property 'foreign-key-publication-preserves-waiters))
 
+(rove:deftest foreign-key-retirement-before-relation-admission
+    (with-test-catalog (db)
+      (let* ((*catalog-durable-generation* 7)
+             (key (make-pg-foreign-key :referenced-table-oid 10 :referenced-index-oid 11))
+             (stale (make-pg-class :oid 12 :name "child" :foreign-keys (list key)))
+             (current (make-pg-class :oid 12 :name "child"))
+             (insert '(:dml-type :insert))
+             (attempts 0))
+        (setf (gethash "child" (database-tables db)) current)
+        ;; Publication between planning and lookup. No old parent or index
+        ;; descriptor exists with which to build the pre-grant reader set.
+        (rove:ok (null (with-dml-plan-retry
+                         (let ((table (if (= (incf attempts) 1) stale current)))
+                           (when (eq table stale) (incf *catalog-durable-generation*))
+                           (dml-foreign-key-readers table insert)))))
+        (rove:ok (= attempts 2))
+        ;; A non-retryable caller must fail before registering a NIL index.
+        (setf (gethash "parent" (database-tables db)) (make-pg-class :oid 10 :name "parent"))
+        (rove:ok (signals-sqlstate-p "40001" (dml-foreign-key-readers stale insert))))))
+
 (rove:deftest deferred-foreign-key-checks-follow-constraint-identity
     (with-test-catalog (db)
       (let* ((fk (make-pg-foreign-key :name "fk" :oid 7 :referenced-index-oid 4

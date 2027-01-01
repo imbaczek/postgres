@@ -91,8 +91,14 @@ The executor rechecks the affected objects under their relation gates."
             (with-write-lock
               (some (lambda (name) (partition-index-p (lookup-index name))) (getf ast :names))))))))
 
+(defun single-constraint-drop-p (ast)
+  (and (eq (getf ast :type) :alter-table)
+       (eq (getf ast :action) :drop-constraint)
+       (not (getf ast :actions))))
+
 (defun catalog-ddl-mode (ast)
-  "Classify once for both statement admission and execution."
+  "A single DROP may find a newly installed constraint after relation admission.
+Keep both publication paths available until the target is stable."
   (cond ((partition-catalog-ddl-p ast) :partition)
         ((and (stageable-catalog-ddl-p ast nil)
               (or (member (getf ast :type) '(:create-view :drop-view :create-function :alter-function :drop-function

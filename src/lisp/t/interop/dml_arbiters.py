@@ -13,6 +13,11 @@ def check_ordering(peers):
     run("ALTER TABLE arb_keys ALTER COLUMN label TYPE int USING label::int", "42804")
     run('CREATE UNIQUE INDEX arb_ci ON arb_keys ((lower(label) COLLATE "C"))')
     run("INSERT INTO arb_keys VALUES (1,'one',1)")
+    for predicate in ("true OR 1/0=0", "false AND 1/0=0", "NOT (false AND 1/0=0)"):
+        run("INSERT INTO arb_keys VALUES (1) ON CONFLICT (id) WHERE " + predicate + " DO NOTHING")
+    for predicate in ("1/0=0 OR true", "NULL::bool AND 1/0=0", "id=1/0"):
+        run("INSERT INTO arb_keys VALUES (1) ON CONFLICT (id) WHERE " + predicate + " DO NOTHING",
+            "22012")
     insert = "INSERT INTO arb_keys VALUES (2,'one',42) ON CONFLICT "
     update = " DO UPDATE SET amount = excluded.amount RETURNING old.amount, new.amount"
     for key in ('label COLLATE "default"', '(label COLLATE "C")', 'label, amount',
@@ -70,7 +75,7 @@ def check_predicates(peers):
     run("CREATE UNIQUE INDEX only_active ON arb_flags (email) WHERE active")
     run("CREATE UNIQUE INDEX only_present ON arb_flags (lower(email)) WHERE deleted_at IS NULL")
     run("CREATE UNIQUE INDEX only_numbered ON arb_flags ((n*2)) WHERE n IS NOT NULL")
-    run("CREATE UNIQUE INDEX only_outer ON arb_flags ((n+3)) WHERE n < 0 OR n > 10")
+    run("CREATE UNIQUE INDEX only_outer ON arb_flags ((n+(1+2))) WHERE n < 0 OR n > 5*2")
     run("INSERT INTO arb_flags VALUES ('abc',true,NULL,99)")
     sql = "INSERT INTO arb_flags VALUES ('abc',true,NULL,99) ON CONFLICT "
     for target in ("(email) WHERE active = true", "(email) WHERE true = active",
@@ -80,8 +85,19 @@ def check_predicates(peers):
                    "(lower(email)) WHERE deleted_at IS NULL OR (deleted_at IS NULL AND active)",
                    "((n*2)) WHERE n=1 OR n=2", "((n*2)) WHERE NULL::bool",
                    "((n*2)) WHERE n<>0 AND NOT active",
-                   "((n+3)) WHERE n>20 OR n<0", "((n+3)) WHERE NOT (n<=20)"):
+                   "((n+3)) WHERE n>20 OR n<0", "((n+3)) WHERE NOT (n<=20)",
+                   "((n+(6/2))) WHERE n>(8+3)"):
         run(sql + target + " DO NOTHING")
+    run(sql + "((n+1/0)) WHERE n>11 DO NOTHING", "22012")
+    stmt = b"constant_key"
+    prepared = sql + "((n+($1+1))) WHERE n>$2+1 DO NOTHING"
+    assert compare(peers, [parse(prepared, name=stmt)], prepared) == [(b"1", b""), (b"Z", b"I")]
+    for args in ([b"2", b"9"], [b"3", b"9"], [b"2", b"8"], [b"2", b"10"]):
+        messages = compare(peers, [bind([], args, statement=stmt), execute()], args)
+        if args[0] == b"2" and int(args[1]) >= 9:
+            assert messages == [(b"2", b""), (b"C", b"INSERT 0 0\0"), (b"Z", b"I")], messages
+        else:
+            assert messages[0][0] == b"E" and messages[0][1][0] == "42P10", messages
     for target in ("(email) WHERE active = false", "(email) WHERE active IS NOT FALSE",
                    "(email) WHERE active IS TRUE", "(email) WHERE active OR n>0",
                    "(email) WHERE active AND false", "(email) WHERE active AND null",
