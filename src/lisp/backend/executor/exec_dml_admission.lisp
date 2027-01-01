@@ -159,7 +159,8 @@ drop may retire a constraint and its referenced table in a single commit."
   (let* ((*dml-admission-check* nil)
          (*active-dml-target-oids* (cons (pg-class-oid table) *active-dml-target-oids*))
          (cache (when (and (null *clog-terminal-status-cache*)
-                           (member (getf prepared :dml-type) '(:update :delete :merge)))
+                           (or (getf prepared :conflict)
+                               (member (getf prepared :dml-type) '(:update :delete :merge))))
                   (make-clog-terminal-status-cache)))
          (*clog-terminal-status-cache* (or cache *clog-terminal-status-cache*))
          ;; Reuse the path while keeping WAL and file existence checks live.

@@ -483,6 +483,36 @@ introduce alignment padding after the two-byte prefix."
                (rove:ok (eq :free (unique-xid-conflict-status +frozen-xid+ 43 44))))
           (setf (symbol-function 'clog-get) reader)))))
 
+(cl-spec:defproperty conflict-probes-observe-completion-within-one-statement
+    ((n (range integer 1 32)) (mode (range integer 0 3)))
+  (:about execute-admitted-dml unique-xid-conflict-status)
+  (:trials (:normal 12))
+  (call-with-queued-clog-test
+   (lambda ()
+     (let ((*active-xids* '(43 44))
+           (*clog-terminal-status-cache* nil)
+           (committed (logbitp 0 mode)))
+       (clog-set 41 +clog-committed+)
+       (and (execute-admitted-dml
+             (list :dml-type :insert :conflict (list :action (if (logbitp 1 mode) :nothing :update)))
+             (lambda (table rel xid)
+               (declare (ignore table rel))
+               (flet ((probe (insert delete) (unique-xid-conflict-status insert delete xid)))
+                 (let ((waiting (loop repeat n always (and (equal (probe 41 43) '(:wait . 43))
+                                                           (equal (probe 43 0) '(:wait . 43)))))
+                       ;; Only the completed creator can be remembered so far.
+                       (cache *clog-terminal-status-cache*))
+                   (when (and waiting cache (find 41 cache) (not (find 43 cache)))
+                     (clog-set 43 (if committed +clog-committed+ +clog-aborted+))
+                     (loop repeat n always
+                                    (and (eq (probe 41 43) (if committed :free :violation))
+                                         (eq (probe 43 0) (if committed :violation :free))))))))
+             (make-pg-class :oid 7788) nil 44 nil nil)
+            (null *clog-terminal-status-cache*))))))
+
+(rove:deftest conflict-probes-retry-active-versions
+    (unit-check-property 'conflict-probes-observe-completion-within-one-statement :seed 3657))
+
 (rove:deftest heap-refill-advances-through-reusable-line-pointers
     (call-with-queued-clog-test
      (lambda ()
