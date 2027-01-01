@@ -80,6 +80,10 @@ See [completed work](COMPLETED.md) for shipped milestones and verification recor
 
 [Module guide](MODULES.md) · [Paired measurements and remaining costs](BENCHMARKING-refactor.md)
 
+## PostgreSQL compatibility
+
+[Ranked gaps](TODO-compatibility.md) · [Feature matrix and evidence](COMPATIBILITY.md)
+
 ## Open development tasks
 
 [Remaining implementation work and audits](TODO-open.md)
