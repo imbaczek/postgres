@@ -3,13 +3,13 @@
 (in-package #:pg)
 
 (defun logical-publication-entry-valid-p (entry)
-  (and (logical-plist-has-exact-keys-p entry '(:name :oid :generation :unsupported))
+  (and (logical-plist-has-exact-keys-p entry '(:name :oid :generation :transition))
        (let ((name (getf entry :name)) (oid (getf entry :oid)) (generation (getf entry :generation)))
          (and (stringp name) (not (find (code-char 0) name))
               (<= 1 (length (string->bytes name)) 63)
               (integerp oid) (< 0 oid #x100000000)
               (integerp generation) (<= 0 generation #xffffffffffffffff)
-              (member (getf entry :unsupported) '(nil t))))))
+              (not (null (member (getf entry :transition) '(nil :enter :leave))))))))
 
 (defun logical-validate-publication-selection (selection)
   (unless (and (listp selection) (<= (length selection) #xffff))
@@ -41,7 +41,10 @@
       (logical-write-string-u32 buffer (getf publication :name))
       (logical-write-u32 buffer (getf publication :oid))
       (logical-write-u64 buffer (getf publication :generation))
-      (logical-write-u8 buffer (if (getf publication :unsupported) 1 0)))))
+      ;; Only an UPDATE can change kind. Use the pgoutput tags for a
+      ;; boundary crossing. Zero preserves the original operation.
+      (logical-write-u8 buffer (ecase (getf publication :transition)
+                                 ((nil) 0) (:enter (char-code #\I)) (:leave (char-code #\D)))))))
 
 (defun logical-validate-row-columns (columns)
   "Require the relation descriptor to use physical slot order exactly."
@@ -149,15 +152,27 @@
                      collect (list :name (logical-read-string-u32 cursor)
                                    :oid (logical-read-u32 cursor)
                                    :generation (logical-read-u64 cursor)
-                                   :unsupported
-                                   (case (logical-read-u8 cursor)
-                                     (0 nil) (1 t)
-                                     (otherwise (error "invalid historic publication flags")))))))))
+                                   :transition
+                                   (case (code-char (logical-read-u8 cursor))
+                                     (#\Nul nil)
+                                     (#\I :enter)
+                                     (#\D :leave)
+                                     (otherwise (error "invalid historic publication transition")))))))))
 
 (defun logical-validate-change-publications (change)
   (let ((selection (logical-change-publication-selection change)))
     (unless (eq selection :unknown)
       (logical-validate-publication-selection selection)
+      (dolist (relation selection)
+        (dolist (entry (getf relation :publications))
+          (let ((transition (getf entry :transition)))
+            (when transition
+              (unless (and (eq (logical-change-kind change) :update)
+                           (logical-change-key-attnums change))
+                (error "publication transition requires a keyed UPDATE"))
+              (when (and (eq transition :enter)
+                         (find +logical-unchanged-toast+ (logical-change-new-values change) :test #'eq))
+                (error "publication INSERT requires a complete new row"))))))
       (let ((expected
               (case (logical-change-kind change)
                 ((:insert :update :delete) (list (logical-change-relation-oid change)))

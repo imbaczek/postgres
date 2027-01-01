@@ -542,7 +542,7 @@
 (defun standard-test-truncate-change (data)
   (pg::make-logical-change
    :kind :truncate
-   :publication-selection '((:relation-oid 10 :publications ((:name "p" :oid 100 :generation 1 :unsupported nil)))
+   :publication-selection '((:relation-oid 10 :publications ((:name "p" :oid 100 :generation 1 :transition nil)))
                             (:relation-oid 11 :publications nil))
    :event-payload (pg::catalog-readable-data-string data)))
 

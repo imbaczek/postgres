@@ -706,7 +706,7 @@
            (change (logical-test-change :insert 7 701 :new-values #(1 2 "value")))
            (frames nil) (fail-relation nil))
       (setf (logical-change-publication-selection change)
-            '((:relation-oid 701 :publications ((:name "p" :oid 100 :generation 1 :unsupported nil)))))
+            '((:relation-oid 701 :publications ((:name "p" :oid 100 :generation 1 :transition nil)))))
       (ensure-directories-exist directory)
       (unwind-protect
            (progn
@@ -740,7 +740,7 @@
            (second (logical-test-change :insert 7 701 :new-values #(3 4 "second")))
            (frames nil))
       (setf (logical-change-publication-selection first)
-            '((:relation-oid 701 :publications ((:name "p" :oid 100 :generation 1 :unsupported nil)))))
+            '((:relation-oid 701 :publications ((:name "p" :oid 100 :generation 1 :transition nil)))))
       (unwind-protect
            (progn
              (setf (symbol-function 'standard-xlog-data)
@@ -767,7 +767,7 @@
            (original (symbol-function 'standard-xlog-data))
            (first (logical-test-change :insert 7 701 :new-values #(1 2 "first")))
            (second (logical-test-change :insert 7 701 :new-values #(3 4 "second")))
-           (selection '((:relation-oid 701 :publications ((:name "p" :oid 100 :generation 1 :unsupported nil)))))
+           (selection '((:relation-oid 701 :publications ((:name "p" :oid 100 :generation 1 :transition nil)))))
            (sent nil))
       (setf (logical-change-publication-selection first) selection
             (logical-change-publication-selection second) selection
@@ -799,7 +799,7 @@
            (change (logical-test-change :insert 7 701 :new-values #(1 2 "value")))
            (frames nil))
       (setf (logical-change-publication-selection change)
-            '((:relation-oid 701 :publications ((:name "p" :oid 100 :generation 1 :unsupported nil)))))
+            '((:relation-oid 701 :publications ((:name "p" :oid 100 :generation 1 :transition nil)))))
       (ensure-directories-exist directory)
       (unwind-protect
            (progn

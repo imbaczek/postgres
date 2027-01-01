@@ -69,13 +69,18 @@ An invalid filter takes precedence over an absent identity across publications."
           (list :relation-oid (pg-class-oid table)
                 :publications
                 (sort
-                 (loop for publication being the hash-values of (database-publications (current-database))
+                 (loop for publication being the hash-values of (visible-publications)
                        for entry = (publication-table-entry publication (pg-class-name table))
                        when (and entry (member kind (pg-publication-publish-actions publication)))
-                         collect (list :name (copy-seq (pg-publication-name publication))
-                                       :oid (pg-publication-oid publication)
-                                       :generation (or (pg-publication-generation publication) 0)
-                                       :unsupported (not (null (getf entry :filter)))))
+                         collect (let ((member (list :name (copy-seq (pg-publication-name publication))
+                                                     :oid (pg-publication-oid publication)
+                                                     :generation (or (pg-publication-generation publication) 0)
+                                                     :transition nil)))
+                                   ;; Capture the immutable expression here. Evaluate after
+                                   ;; releasing catalog and page locks, before projection.
+                                   (when (and (not (eq kind :truncate)) (getf entry :filter))
+                                     (setf (getf member :filter) (getf entry :filter)))
+                                   member))
                  #'string< :key (lambda (entry) (getf entry :name)))))))
 
 (defun logical-capture-encoded-event (backend encoded total)

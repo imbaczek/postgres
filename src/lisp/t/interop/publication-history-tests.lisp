@@ -13,9 +13,9 @@
 
 (deftest historic-publication-bytes-and-corruption
     (let* ((selection '((:relation-oid 7 :publications
-                         ((:name "p" :oid 9 :generation 11 :unsupported t)))))
+                         ((:name "p" :oid 9 :generation 11 :transition :enter)))))
            (buffer (pg::make-payload))
-           (expected (octets '(1 0 7 0 0 0 1 0 1 0 0 0 112 9 0 0 0 11 0 0 0 0 0 0 0 1))))
+           (expected (octets '(1 0 7 0 0 0 1 0 1 0 0 0 112 9 0 0 0 11 0 0 0 0 0 0 0 73))))
       (pg::logical-write-publication-selection buffer selection)
       (ok (equalp expected buffer))
       (ok (equal selection (pg::logical-read-publication-selection
@@ -79,17 +79,32 @@
            (ok (= 2 (length (history-test-select (list row new) '("p"))))))
          (ok (null (history-test-select (list row) '("created_later"))))))))
 
-(deftest historic-selection-validates-duplicates-and-filter-eligibility
+(deftest historic-selection-validates-duplicates-and-transitions
     (let ((duplicate '((:relation-oid 201 :publications
-                        ((:name "p" :oid 9 :generation 1 :unsupported nil)
-                         (:name "p" :oid 10 :generation 2 :unsupported nil))))))
-      (ok (handler-case (progn (pg::logical-encode-change (history-test-row :insert duplicate)) nil)
-            (error () t))))
-  (let ((filtered (history-test-row :insert
-                                    '((:relation-oid 201 :publications
-                                       ((:name "filtered" :oid 9 :generation 1 :unsupported t)))))))
-    (ok (null (history-test-select (list filtered) '("other"))))
-    (ok (equal "0A000" (sqlstate-of (history-test-select (list filtered) '("filtered")))))))
+                        ((:name "p" :oid 9 :generation 1 :transition nil)
+                         (:name "p" :oid 10 :generation 2 :transition nil)))))
+          (enter '((:relation-oid 201 :publications
+                    ((:name "p" :oid 9 :generation 1 :transition :enter))))))
+      (dolist (selection (list duplicate enter))
+        (ok (handler-case (progn (pg::logical-encode-change (history-test-row :insert selection)) nil)
+              (error () t))))
+      ;; An UPDATE leaving the filter can reuse TOAST. Turning the same
+      ;; payload into an INSERT must be rejected on write and on replay.
+      (let ((row (history-test-row :update (copy-tree enter))))
+        (setf (pg::logical-change-columns row)
+              (append (pg::logical-change-columns row)
+                      '((:attnum 2 :name "v" :type :text :typmod -1 :notnull nil)))
+              (pg::logical-change-old-values row) (vector 1 pg::+null+)
+              (pg::logical-change-new-values row) (vector 2 pg::+logical-unchanged-toast+))
+        (ok (handler-case (progn (pg::logical-encode-change row) nil) (error () t)))
+        (setf (getf (first (getf (first (pg::logical-change-publication-selection row))
+                                 :publications)) :transition) :leave)
+        (let ((bytes (pg::logical-encode-change row)))
+          (ok (equal :delete (pg::logical-change-kind
+                              (first (history-test-select (list (pg::logical-decode-change bytes)) '("p"))))))
+          (ok (= (char-code #\D) (aref bytes 33)))
+          (setf (aref bytes 33) (char-code #\I))
+          (ok (handler-case (progn (pg::logical-decode-change bytes) nil) (error () t)))))))
 
 (deftest historic-truncate-selection-is-per-relation
     (call-with-publication-srf-fixture

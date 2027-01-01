@@ -468,7 +468,7 @@ Preserve EQUALP's numeric comparison while descending into SQL value wrappers."
              (pg::make-pg-index :oid 203 :name "alpha_pkey" :table-oid 201)
              (gethash "catalog_counter" (pg::database-sequences database))
              (pg::make-pg-sequence :oid 210 :name "catalog_counter"))
-       (ok (test-row-equal-p '(#(11 "pg_catalog") #(99 "pg_toast") #(2200 "public"))
+       (ok (test-row-equal-p '(#(11 "pg_catalog") #(99 "pg_toast") #(2200 "public") #(12463 "information_schema"))
                              (derived-query-rows "SELECT oid,nspname FROM pg_catalog.pg_namespace ORDER BY oid")))
        (ok (test-row-equal-p (list (vector "alpha" (char-code #\r))
                                    (vector "alpha_pkey" (char-code #\i))
@@ -687,9 +687,12 @@ Preserve EQUALP's numeric comparison while descending into SQL value wrappers."
                        ("SELECT 1 WHERE pg_get_publication_tables('p') IS NULL" "0A000")
                        ("SELECT array_agg(pg_get_publication_tables('p'))" "0A000")))
          (ok (equal (second case) (sqlstate-of (derived-query-rows (first case))))))
-       (setf (getf (first (pg::pg-publication-tables
-                           (gethash "q" (pg::database-publications database)))) :filter) '(:bool t))
-       (ok (equal "0A000" (sqlstate-of (derived-query-rows "SELECT (pg_get_publication_tables('q')).*")))))))
+       (let ((publication (gethash "q" (pg::database-publications database))))
+         (setf (getf (first (pg::pg-publication-tables publication)) :filter) '(:bool t))
+         (pg::validate-publication-definition publication database)
+         (ok (test-row-equal-p '(#(102 201 "true"))
+                               (derived-query-rows
+                                "SELECT gpt.pubid,gpt.relid,pg_get_expr(gpt.qual,gpt.relid) FROM pg_get_publication_tables('q') gpt")))))))
 
 (deftest publication-oids-roundtrip-and-reject-missing-identities
     (let* ((publication (pg::make-pg-publication :name "a" :oid 500))

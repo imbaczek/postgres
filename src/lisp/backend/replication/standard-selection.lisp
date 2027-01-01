@@ -15,20 +15,43 @@
       (mapcar #'sql-name-input names))))
 
 (defun standard-selected-actions (names change)
-  "Select only the immutable publication membership captured with this operation."
+  "Union historic membership across requested publications, per relation.
+A subscriber seeing the old row through one filter and the new row through
+another needs a single UPDATE. A publication without a filter sees both."
   (let ((history (logical-change-publication-selection change))
         (selection (make-hash-table :test #'eql)))
     (when (eq history :unknown)
       (ereport "0A000" "logical WAL lacks historic publication selection"))
     (logical-validate-publication-selection history)
     (dolist (relation history)
-      (dolist (publication (getf relation :publications))
-        (when (member (getf publication :name) names :test #'string=)
-          (when (getf publication :unsupported)
-            (ereport "0A000" "historic publication row filters are not supported by pgoutput"))
-          (setf (gethash (getf relation :relation-oid) selection)
-                (list (logical-change-kind change))))))
+      (let ((oid (getf relation :relation-oid)))
+        (dolist (publication (getf relation :publications))
+          (when (member (getf publication :name) names :test #'string=)
+            (let* ((previous (gethash oid selection))
+                   (action (ecase (getf publication :transition)
+                             ((nil) (logical-change-kind change))
+                             (:enter :insert)
+                             (:leave :delete))))
+              (setf (gethash oid selection)
+                    (if (and previous (not (eq previous action))) :update action)))))))
     selection))
+
+(defun standard-selected-row (names change)
+  "Preserve the captured images for other consumers and both sender passes."
+  (let ((action (gethash (logical-change-relation-oid change)
+                         (standard-selected-actions names change))))
+    (cond ((null action) nil)
+          ((eq action (logical-change-kind change)) change)
+          (t
+           (unless (eq :update (logical-change-kind change))
+             (error "invalid historic publication transition"))
+           (let ((row (copy-logical-change change)))
+             (setf (logical-change-kind row) action
+                   (logical-change-publication-selection row) :unknown)
+             (ecase action
+               (:insert (setf (logical-change-old-values row) nil))
+               (:delete (setf (logical-change-new-values row) nil)))
+             row)))))
 
 (defun standard-truncate-oids (data selection)
   (let ((names (getf data :tables)) (oids (getf data :relation-oids)))
@@ -36,7 +59,7 @@
                  (every #'stringp names)
                  (every (lambda (oid) (and (integerp oid) (< 0 oid #x100000000))) oids))
       (ereport "0A000" "TRUNCATE WAL lacks immutable relation identities"))
-    (remove-if-not (lambda (oid) (member :truncate (gethash oid selection))) oids)))
+    (remove-if-not (lambda (oid) (eq :truncate (gethash oid selection))) oids)))
 
 (defun standard-truncate-relations (change selection)
   (let* ((data (logical-read-data-string (logical-change-event-payload change)))
@@ -70,9 +93,8 @@
                                     change (standard-selected-actions names change))))
                     (when relations (funcall function (cons :truncate relations)))))
                  ((:insert :update :delete)
-                  (when (member kind (gethash (logical-change-relation-oid change)
-                                              (standard-selected-actions names change)))
-                    (funcall function change)))
+                  (let ((selected (standard-selected-row names change)))
+                    (when selected (funcall function selected))))
                  (otherwise (ereport "0A000" "unsupported logical row operation")))))))
 
 (defun standard-map-selected-send-changes (transaction names function)
