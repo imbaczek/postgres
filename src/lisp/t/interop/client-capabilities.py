@@ -403,7 +403,9 @@ def recover_pipeline(cursor):
             pass
         else:
             raise AssertionError("pipeline did not report division by zero")
-        assert connection.info.transaction_status == psycopg.pq.TransactionStatus.INERROR
+    # Leaving pipeline mode drains its final Sync/ReadyForQuery. Check the
+    # settled transaction state, not the state while that drain is in flight.
+    assert connection.info.transaction_status == psycopg.pq.TransactionStatus.INERROR
     cursor.execute("ROLLBACK TO pipeline_recovery")
     assert connection.info.transaction_status == psycopg.pq.TransactionStatus.INTRANS
     cursor.execute("SELECT currval('p13_pipeline_seq')")

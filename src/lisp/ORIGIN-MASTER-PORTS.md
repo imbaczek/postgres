@@ -104,3 +104,8 @@ sequence value of 4, versus 1, 2, 3 and a final value of 3 in the checkout C
 reference and pg-lisp. The checkout-reference extended wire suite passes.
 This difference is recorded for a separate SQL-semantics review rather than
 silently changing the expected result.
+
+CI's psql 16 matrix exposed a timing-sensitive Psycopg pipeline assertion on
+the C reference. The test now checks transaction status after pipeline exit
+drains the final protocol response. Forty repeated runs on each server and a
+full 183-scenario paired local matrix passed.
