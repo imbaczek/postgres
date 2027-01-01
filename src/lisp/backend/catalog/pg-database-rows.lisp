@@ -42,16 +42,21 @@
                                              "CREATE,TEMP,CONNECT" nil)))
   "The two protected initdb templates share a fixed, read-only ACL.")
 
-(defun sql-database-rows ()
+(defun sql-database-rows (&optional name oid)
   "Project installed databases, including initdb's CONNECT-only public
-template grant. New databases have the ordinary implicit database ACL."
-  (with-write-lock
-    (loop for database being the hash-values of (catalog-databases *catalog*)
-          for template-p = (not (null (database-template-p database)))
-          collect (vector (database-oid database) (database-name database) +bootstrap-role-oid+ 6
-                          (char-code #\b) template-p (database-allow-connections-p database) nil -1
-                          +sql-default-tablespace-oid+ "C" "C" "C" +null+ +null+
-                          (if template-p +template-database-acl+ +null+)))))
+template grant. A name or OID probe constructs at most one candidate."
+  (flet ((row (database)
+           (let ((template-p (not (null (database-template-p database)))))
+             (vector (database-oid database) (database-name database) +bootstrap-role-oid+ 6
+                     (char-code #\b) template-p (database-allow-connections-p database) nil -1
+                     +sql-default-tablespace-oid+ "C" "C" "C" +null+ +null+
+                     (if template-p +template-database-acl+ +null+)))))
+    (with-write-lock
+      (if (or name oid)
+          (let ((db (sql-find-database (or name oid))))
+            (when db (list (row db))))
+          (loop for db being the hash-values of (catalog-databases *catalog*)
+                collect (row db))))))
 
 (defun sql-find-database (identity)
   "Resolve a database by name or OID while the caller holds the catalog lock."

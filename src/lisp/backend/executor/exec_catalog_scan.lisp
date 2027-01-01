@@ -3,27 +3,37 @@
 (in-package #:pg)
 
 (defun catalog-scan-key (clauses position type)
-  "Use only top-level equality on the actual source slot. Ignore join
-operands, casts, outer Vars and predicates inside OR. All supported name
-collations here compare for exact equality. No SQL evaluation at plan time."
-  (loop for clause in clauses
-        do (multiple-value-bind (slot operator value value-type probe)
-               (index-comparison-constant clause)
-             (when (and (eql position slot) (equal operator "=")
-                        (ecase type
-                          (:name (member value-type '(:name :varchar :text)))
-                          (:oid (member value-type '(:oid :regclass)))))
-               (cond ((null probe) (return value))
-                     ((eq (first probe) :parameter) (return probe)))))))
+  "Match equality on a local name or OID. Index range conversions do not
+apply to these virtual columns. Allow the two exact session database
+builtins, leaving stored functions and all other expressions to the filter."
+  (flet ((match (column value)
+           (when (and (eq (first column) :col) (eql position (second column))
+                      (ecase type
+                        (:name (member (expr-type value) '(:name :varchar :text)))
+                        (:oid (member (expr-type value) '(:oid :regclass)))))
+             (case (first value)
+               (:const (second value))
+               (:parameter value)
+               (:func
+                (when (and (null (third value))
+                           (member (second value) '("current_database" "current_catalog") :test #'equal)
+                           (null (getf (cdddr value) :builtin-argument-types :unbound))
+                           (not (getf (cdddr value) :routine-oid))
+                           (not (getf (cdddr value) :routine-signature)))
+                  :current-database))))))
+    (loop for clause in clauses
+            thereis (and (eq (first clause) :binop) (equal (second clause) "=")
+                         (or (match (third clause) (fourth clause))
+                             (match (fourth clause) (third clause)))))))
 
 (defun catalog-scan-value (key)
-  "Resolve a parameter when the portal scans, never from an earlier Bind.
-A missing binding or NULL simply leaves evaluation to the executor."
-  (let ((value (if (consp key)
-                   (when (bound-scan-parameter-p key)
-                     (query-parameter-slot (second key) *query-parameter-values*))
-                   key)))
-    (unless (eq value +null+) value)))
+  "Resolve keys in the portal. NULL and missing bindings mean no restriction."
+  (cond ((eq key :current-database) (sql-current-database))
+        ((consp key)
+         (when (bound-scan-parameter-p key)
+           (let ((value (query-parameter-slot (second key) *query-parameter-values*)))
+             (unless (eq value +null+) value))))
+        ((not (eq key +null+)) key)))
 
 (defun select-catalog-row-source (relation where)
   "Specialize the existing zero-argument provider on the execution copy.
@@ -38,8 +48,9 @@ still handles every predicate, including contradictory and NULL keys."
                     (column (aref columns slot)))
                (catalog-scan-key clauses (+ 1 offset slot) (pg-column-type column)))))
       (or (case source
-            (sql-class-rows
-             (let ((name (key "relname")) (oid (key "oid")))
+            ((sql-class-rows sql-database-rows)
+             (let ((name (key (if (eq source 'sql-class-rows) "relname" "datname")))
+                   (oid (key "oid")))
                (when (or name oid)
                  (lambda () (funcall source (catalog-scan-value name) (catalog-scan-value oid))))))
             (sql-attribute-rows

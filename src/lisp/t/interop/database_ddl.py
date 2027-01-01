@@ -51,9 +51,32 @@ def check_protocol(peers):
     assert replies[-2:] == [(b"C", b"DROP DATABASE\0"), (b"Z", b"I")], replies
 
 
+def check_database_probes(peers):
+    query = partial(paired_statement, peers)
+    assert query("SELECT datname FROM pg_database WHERE datname=current_catalog") == [["postgres"]]
+    assert query("SELECT datname FROM pg_database WHERE current_catalog=datname AND oid=1") == []
+    assert query("SELECT datname FROM pg_database WHERE oid=4 OR datname=current_database() "
+                 "ORDER BY oid") == [["template0"], ["postgres"]]
+    query("BEGIN")
+    query("CREATE FUNCTION public.current_database() RETURNS name LANGUAGE sql STABLE "
+          "AS $$SELECT 'template0'::name$$")
+    assert query("SELECT datname FROM pg_database WHERE datname=public.current_database()") == [["template0"]]
+    query("ROLLBACK")
+    for field, oid, values in (("datname", 19, (b"template0", b"absent", None, b"postgres")),
+                               ("oid", 26, (b"5", b"0", None, b"1"))):
+        statement = field.encode()
+        sql = f"SELECT datname FROM pg_database WHERE $1={field}"
+        frames = [parse(sql, (oid,), name=statement)]
+        for value, count in zip(values, (1, 0, 0, 1)):
+            replies = compare(peers, frames + [bind((1,), (value,), statement=statement), execute()], sql)
+            frames = []
+            assert (b"C", f"SELECT {count}\0".encode()) in replies, replies
+
+
 def check(peers, ports):
     query = partial(paired_statement, peers)
     assert len(query(BOOTSTRAP)) == 3
+    check_database_probes(peers)
     rejected(ports, "db_typo", "3D000")
     rejected(ports, "template0", "55000")
     assert query("SELECT datname FROM pg_database WHERE datname='db_typo'") == []
@@ -103,6 +126,7 @@ def check(peers, ports):
     for port in ports:
         with closing(RawConnection(port, database="Client DB")) as client:
             assert client.query("SELECT current_database()") == [["Client DB"]]
+            assert client.query("SELECT datname FROM pg_database WHERE datname=current_database()") == [["Client DB"]]
             client.query("CREATE TABLE db_batch(n int PRIMARY KEY)")
             client.query("INSERT INTO db_batch VALUES (8)")
     assert query("SELECT n FROM db_batch") == []

@@ -27,11 +27,43 @@
           when (logbitp bit mask) do (setf (gethash bit (funcall get-map db)) nil))
     (eq (zerop mask) (not (null (database-empty-p db))))))
 
+(cl-spec:defproperty database-probes-follow-portal-values
+    ((offset (range integer 0 64)) (i (range integer 0 2)))
+  (:about select-catalog-row-source)
+  (:trials (:normal 96))
+  (let* ((*catalog* (make-bootstrap-catalog))
+         (*backend* (make-backend :database "postgres"))
+         (rel (make-sql-system-relation (sql-system-relation-definition 1262)))
+         (source (list :row-source 'sql-database-rows :columns (pg-class-columns rel) :offset offset))
+         (all (sql-database-rows))
+         (expected (nth i all))
+         (name (list :col (+ offset 2) :type :name))
+         (oid (list :col (1+ offset) :type :oid))
+         (current '(:func "current_database" nil :type :name :builtin-argument-types nil)))
+    (flet ((scan (left right)
+             (select-catalog-row-source source (list :binop "=" left right :type :bool))))
+      (let ((by-name (scan '(:parameter 1 :type :name) name))
+            (by-oid (scan oid (list :const (svref expected 0) :type :oid)))
+            (by-session (scan name current))
+            (shadow (scan name (append current '(:routine-oid 17000)))))
+        (and (equalp (funcall by-oid) (list expected))
+             (let ((*query-parameter-values* (vector (svref expected 1))))
+               (equalp (funcall by-name) (list expected)))
+             (let ((*query-parameter-values* (vector "absent"))) (null (funcall by-name)))
+             (let ((*query-parameter-values* (vector +null+))) (equalp (funcall by-name) all))
+             (equalp (funcall shadow) all)
+             (loop for row in all
+                   always (let ((*backend* (make-backend :database (svref row 1))))
+                            (equalp (funcall by-session) (list row)))))))))
+
 (rove:deftest database-lookup-is-read-only
     (unit-check-property 'database-lookup-preserves-absence :seed 3617))
 
 (rove:deftest database-checks-all-local-objects
     (unit-check-property 'database-creation-needs-pristine-source :seed 3618))
+
+(rove:deftest database-probes-resolve-at-execution
+    (unit-check-property 'database-probes-follow-portal-values :seed 3627))
 
 (rove:deftest startup-admits-known-databases-only
     (let* ((*catalog* (make-bootstrap-catalog))
