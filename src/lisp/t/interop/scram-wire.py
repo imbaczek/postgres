@@ -1,5 +1,6 @@
 """Exercise the native SCRAM exchange with a real libpq client."""
 
+import argparse
 import os
 from pathlib import Path
 import runpy
@@ -20,6 +21,53 @@ def query(server, password, statement='SELECT 42', *, user='postgres', options='
         ['psql', '-XAwqt', '-d', dsn, '-c', statement],
         env={**os.environ, 'PGPASSWORD': password, 'PGOPTIONS': options, 'LC_ALL': 'C'},
         capture_output=True, text=True, timeout=15)
+
+
+def check_saslprep(server, password, require_corrected):
+    """Test upstream test_saslprep examples through role creation and real logins."""
+    # Grant just the existing restricted SQL admission used by this fixture.
+    user = 'normalization_fixture'
+    for statement in (f"CREATE ROLE {user} LOGIN PASSWORD 'initial-fixture'",
+                      f"GRANT USAGE ON LANGUAGE sql TO {user} WITH GRANT OPTION"):
+        assert query(server, password, statement).returncode == 0, statement
+
+    def accepts(sample):
+        result = query(server, sample, user=user)
+        if result.returncode:
+            assert 'password authentication failed' in result.stderr, result.stderr
+            return False
+        assert result.stdout.strip() == '42'
+        return True
+
+    # The executable version alone cannot distinguish development builds.
+    maps = Path(f'/proc/{server.process.pid}/maps')
+    if maps.is_file():
+        paths = {line.split(maxsplit=5)[-1] for line in maps.read_text().splitlines()
+                 if '/libpq.so.' in line}
+        assert len(paths) == 1, paths
+        print('scram-wire: verifier library', paths.pop(), flush=True)
+    print('scram-wire: client', subprocess.check_output(['psql', '--version'], text=True).strip(), flush=True)
+
+    # PostgreSQL uses the original input when SASLprep rejects a string.
+    folded = {}
+    for code, sample, alternate in (
+            ('U+0340', 'a\u0340', '\u00e0'),
+            ('U+FB1D', '\ufb1d', '\u05d9\u05b4'),
+            ('U+03F9', '\u03f9', '\u03a3'),
+            ('U+1D2C', '\u1d2c', 'A'),
+            ('U+00AD', 'I\u00adX', 'IX')):
+        assert query(server, password, f"ALTER ROLE {user} PASSWORD '{sample}'").returncode == 0, code
+        assert accepts(sample), f'{code}: incompatible verifier and client libpq normalization'
+        folded[code] = accepts(alternate)
+
+    # Unassigned in Unicode 3.2 and mapped-to-nothing controls.
+    assert not folded['U+03F9'] and not folded['U+1D2C'] and folded['U+00AD'], folded
+    # The corrected order permits a + U+0340 and rejects U+FB1D on bidi grounds.
+    corrected = folded['U+0340']
+    assert corrected != folded['U+FB1D'], folded
+    if require_corrected and not corrected:
+        raise AssertionError('libpq lacks the SASLprep ordering change 16951c4ef81')
+    print('scram-wire: SASLprep matched, 16951c4ef81 behavior =', corrected, flush=True)
 
 
 def check_language_grantor_login(server, password):
@@ -128,6 +176,12 @@ def check_backup_login(source, password='wire-fixture'):
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--require-corrected-saslprep', action='store_true',
+                        help='require the normalization order from PostgreSQL 16951c4ef81')
+    args = parser.parse_args()
+    if not __debug__:
+        parser.error('enable assertions')
     server = OwnedLisp()
     try:
         password = server.root / 'pwfile'
@@ -169,6 +223,7 @@ def main():
                 assert query(server, 'rotated-fixture').returncode == 0
             server.stop()
         start_and_check_login(server, 'rotated-fixture')
+        check_saslprep(server, 'rotated-fixture', args.require_corrected_saslprep)
         check_language_grantor_login(server, 'rotated-fixture')
         assert query(server, 'wire-fixture').returncode != 0
         version = query(server, 'rotated-fixture',

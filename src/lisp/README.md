@@ -95,6 +95,24 @@ preserve HBA policy and persisted SCRAM roles. Supported role and grant changes
 are transactional and survive restart and native clone; rolled-back changes do
 not persist.
 
+`bin/initdb` and SQL password changes load `libpq.so.5`. Use a matching libpq
+for these processes and for clients. PostgreSQL
+[16951c4ef81](https://github.com/postgres/postgres/commit/16951c4ef81)
+changed SASLprep ordering for some Unicode inputs. Even two builds reporting
+the same development version can disagree. A mismatch can prevent login.
+Physical copies keep the original verifier.
+
+Run `python3 t/interop/scram-wire.py` from `src/lisp` with the intended service
+environment and client on `PATH`. It uses disposable roles, reports the loaded
+verifier library on Linux, and checks the client's behavior. To require the
+corrected behavior with a specific PostgreSQL installation, run
+
+```sh
+prefix=/path/to/postgresql
+PATH="$prefix/bin:$PATH" LD_LIBRARY_PATH="$prefix/lib" \
+  python3 t/interop/scram-wire.py --require-corrected-saslprep
+```
+
 On first initialization, missing implicit policy files located in owned PGDATA are
 created without replacing existing files. Once the initialization marker exists,
 a missing HBA file is an error. Physical backups copy the active policy generation,

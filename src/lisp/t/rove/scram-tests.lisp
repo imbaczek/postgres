@@ -29,6 +29,28 @@
   (rove:ok (null (scram-build-role-verifier "")))
   (rove:ok (rove:signals (scram-build-role-verifier (string (code-char 0))) 'pg-error)))
 
+(cl-spec:defproperty scram-fixed-size-base64-is-canonical
+    ((octet (range integer 0 255)))
+  (:about scram-decode64)
+  (:trials (:normal 64))
+  (loop for size in '(16 32)
+        for bytes = (make-array size :element-type '(unsigned-byte 8) :initial-element octet)
+        for text = (scram-encode64 bytes)
+        for early = (copy-seq text)
+        for missing = (copy-seq text)
+        always (progn
+                 ;; Preserve the encoded length in both malformed inputs.
+                 (setf (char early 3) #\=
+                       (char missing (1- (length missing))) #\A)
+                 (and (equalp bytes (scram-decode64 text size))
+                      (null (scram-decode64 early size))
+                      (null (scram-decode64 missing size))))))
+
+(rove:deftest scram-rejects-data-after-padding-and-unused-bits
+    (unit-check-property 'scram-fixed-size-base64-is-canonical)
+  (dolist (case '(("AB==" 1) ("AAB=" 2) ("AA==AA==" 4) ("AAA=AAA=" 5)))
+    (rove:ok (null (apply #'scram-decode64 case)))))
+
 (rove:deftest scram-wire-rejects-invalid-input
     (rove:ok (null (scram-decode-proof (make-string 44 :initial-element (code-char 233)))))
   (multiple-value-bind (bare nonce binding) (scram-parse-client-first "y,,n=,r=test")
