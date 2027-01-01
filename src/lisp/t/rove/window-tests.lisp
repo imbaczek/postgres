@@ -52,6 +52,29 @@
                (setf rank next-rank dense next-dense))
           always (and (= rank start) (= dense groups)))))
 
+(cl-spec:defproperty ntile-uses-only-first-argument
+    ((size (range integer 2 32)) (buckets (range integer 1 40)))
+  (:about make-window-ntile-projector)
+  (:trials (:normal 128))
+  (let ((function '(:input (:col 1 :type :int4) :slot 1)))
+    (flet ((tiles (initial)
+             (let ((project (make-window-ntile-projector function size)))
+               ;; A second evaluation would reject the invalid count.
+               (loop for i below size
+                     for row = (vector (if (zerop i) initial 0) nil)
+                     do (funcall project row)
+                     collect (aref row 1)))))
+      (and (equal (tiles +null+) (make-list size :initial-element +null+))
+           (equal (tiles buckets)
+                  (loop with remaining = size
+                        for number from 1 to buckets
+                        for width = (ceiling remaining (1+ (- buckets number)))
+                        do (decf remaining width)
+                        append (make-list width :initial-element number)))))))
+
+(rove:deftest window-ntile-caches-null-and-positive-counts
+    (unit-check-property 'ntile-uses-only-first-argument))
+
 (cl-spec:defproperty moving-input-evaluates-only-selected-rows
     ((amount (range integer -1000000 1000000)) (divisor (range integer -4 4)))
   (:about bind-moving-aggregate-input)

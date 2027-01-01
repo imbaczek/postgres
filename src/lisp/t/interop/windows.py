@@ -19,6 +19,28 @@ SETUP = (
     "CREATE SEQUENCE win_seq",
 )
 
+# Before 230af8217c1, C kept evaluating NTILE's argument after a first
+# NULL. On such servers the equivalent constant keeps the rest of the
+# window intact, including nextval calls in the other columns.
+FIRST_NULL_REFERENCE = {}
+
+
+def first_null_ntile(statement, argument):
+    sql = statement.format(argument)
+    FIRST_NULL_REFERENCE[sql] = statement.format("NULL::int4")
+    return sql
+
+
+def ntile_reference(peer):
+    # Both versions report 20devel. Probe the actual partition behavior.
+    rows = peer.query("SELECT ntile(NULLIF(id, 1)) OVER (ORDER BY id) "
+                      "FROM win_input WHERE id <= 2 ORDER BY id")
+    if rows == [[None], [None]]:
+        return {}
+    assert rows == [[None], ["1"]], rows
+    return FIRST_NULL_REFERENCE
+
+
 CASES = [
     "SELECT lead(NULLIF(v,20),2,42) IGNORE NULLS OVER (ORDER BY id) FROM win_input ORDER BY id",
     "SELECT lag(v,-1,42) IGNORE NULLS OVER (PARTITION BY g ORDER BY id) FROM win_input ORDER BY g,id",
@@ -122,7 +144,8 @@ CASES = [
     "SELECT percent_rank() OVER (), cume_dist() OVER () WHERE false",
     "SELECT id, ntile(3) OVER (ORDER BY id), ntile(20) OVER (ORDER BY id) FROM win_input ORDER BY id",
     "SELECT id, ntile(NULL) OVER (ORDER BY id), ntile(2) OVER (PARTITION BY g ORDER BY id) FROM win_input ORDER BY id",
-    "SELECT id, ntile(CASE WHEN id = 1 THEN NULL WHEN id = 2 THEN 3 ELSE 0 END) OVER (ORDER BY id) FROM win_input ORDER BY id",
+    first_null_ntile("SELECT id, ntile({}) OVER (ORDER BY id) FROM win_input ORDER BY id",
+                     "CASE WHEN id = 1 THEN NULL WHEN id = 2 THEN 3 ELSE 0 END"),
     "SELECT id, ntile(CASE WHEN id = 1 THEN 3 ELSE 3 / (id - id) END) OVER (ORDER BY id) FROM win_input ORDER BY id",
     "SELECT id, ntile(0) OVER (ORDER BY id) FROM win_input",
     "SELECT id, ntile(-1) OVER (ORDER BY id) FROM win_input",
@@ -143,12 +166,18 @@ CASES = [
     "SELECT id FROM win_input WINDOW unused AS (ORDER BY id RANGE (1 / 0) PRECEDING)",
     "SELECT rank() OVER (ORDER BY id RANGE BETWEEN (1 / 0) PRECEDING AND (2147483647 + 1) FOLLOWING) FROM win_input",
     "SELECT setval('win_seq',1,false)",
-    "SELECT id, sum(nextval('win_seq')) OVER w, ntile(CASE WHEN id = 1 THEN NULL ELSE nextval('win_seq')::int4 END) OVER w FROM win_input WINDOW w AS (ORDER BY id ROWS UNBOUNDED PRECEDING) ORDER BY id",
+    first_null_ntile("SELECT id, sum(nextval('win_seq')) OVER w, ntile({}) OVER w "
+                     "FROM win_input WINDOW w AS (ORDER BY id ROWS UNBOUNDED PRECEDING) ORDER BY id",
+                     "CASE WHEN id = 1 THEN NULL ELSE nextval('win_seq')::int4 END"),
     "SELECT setval('win_seq',1,false)",
-    "SELECT id, sum(nextval('win_seq')) OVER w, ntile(CASE WHEN (id + 1) / 2 = 1 THEN NULL ELSE nextval('win_seq')::int4 END) OVER w FROM win_input WINDOW w AS (ORDER BY (id + 1) / 2) ORDER BY id",
+    first_null_ntile("SELECT id, sum(nextval('win_seq')) OVER w, ntile({}) OVER w "
+                     "FROM win_input WINDOW w AS (ORDER BY (id + 1) / 2) ORDER BY id",
+                     "CASE WHEN (id + 1) / 2 = 1 THEN NULL ELSE nextval('win_seq')::int4 END"),
     "SELECT id, cume_dist() OVER w, array_agg((id + 1) / 2) OVER w FROM win_input WINDOW w AS (ORDER BY (id + 1) / 2 RANGE BETWEEN CURRENT ROW AND CURRENT ROW) ORDER BY id",
     "SELECT setval('win_seq',1,false)",
-    "SELECT id, sum(nextval('win_seq')) OVER w, ntile(CASE WHEN id = 1 THEN NULL ELSE nextval('win_seq')::int4 END) OVER w FROM win_input WINDOW w AS (ORDER BY id RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) ORDER BY id",
+    first_null_ntile("SELECT id, sum(nextval('win_seq')) OVER w, ntile({}) OVER w FROM win_input "
+                     "WINDOW w AS (ORDER BY id RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) ORDER BY id",
+                     "CASE WHEN id = 1 THEN NULL ELSE nextval('win_seq')::int4 END"),
     "SELECT id, percent_rank() OVER (PARTITION BY g ORDER BY v) FROM win_input ORDER BY id",
     "SELECT id, percent_rank() OVER (PARTITION BY g ORDER BY v), cume_dist() OVER (PARTITION BY g ORDER BY v) FROM win_input ORDER BY id",
     "SELECT id, percent_rank() OVER (ORDER BY g NULLS FIRST, v DESC), cume_dist() OVER (ORDER BY g NULLS FIRST, v DESC) FROM win_input ORDER BY id",
@@ -786,8 +815,14 @@ def check_window_costs(peers):
         ("first_value(v + k) IGNORE NULLS OVER ()", 1),
     ):
         check_demand(expression, demand)
-    check_demand("lead(v, k * 2) OVER ()", 3, estimated=10)
-    check_demand("lead(v, k + 1) OVER ()", 3, estimated=6.5)
+    # The exact means require all ten k values to have equal weight.
+    # ANALYZE samples only 300 of win_cost's 1,000 rows.
+    for peer in peers:
+        peer.query("CREATE TABLE win_offsets(k integer, v integer)")
+        peer.query("INSERT INTO win_offsets SELECT i%10,i FROM generate_series(1,200) g(i)")
+        peer.query("ANALYZE win_offsets")
+    check_demand("lead(v, k * 2) OVER ()", 3, "win_offsets", 200, estimated=10)
+    check_demand("lead(v, k + 1) OVER ()", 3, "win_offsets", 200, estimated=6.5)
     # A full period contributes residues 0..16. Offsets read forward
     # for LEAD, while LAG never looks ahead for positive dividends.
     check_demand("lead(v, v % 17) OVER ()", 2, estimated=9)
@@ -898,11 +933,18 @@ def check(reference_port, native_port, base, socket):
         for sql in SETUP:
             results = [peer.observe(sql) for peer in peers]
             assert results[0] == results[1], (sql, results)
+        reference = ntile_reference(peers[0])
         for index, sql in enumerate(CASES, 1):
-            results = [peer.observe(sql) for peer in peers]
+            results = [peers[0].observe(reference.get(sql, sql)), peers[1].observe(sql)]
             assert results[0] == results[1], (index, sql, results)
             print(f"windows: {index}: PASS", flush=True)
         print(f"windows: {len(CASES)} C differential cases PASS", flush=True)
+        # A later row must never evaluate the division. The next partition
+        # still gets its own bucket count.
+        assert peers[1].query(
+            "SELECT id, ntile(CASE WHEN id=1 THEN NULL WHEN id=4 THEN 2 ELSE 1/(id-id) END) "
+            "OVER (PARTITION BY g ORDER BY id) FROM win_input WHERE id<=5 ORDER BY id"
+        ) == [["1", None], ["2", None], ["3", None], ["4", "1"], ["5", "2"]]
         # A fresh unbounded Execute can repeat a shared result. Compare
         # the binary payload and row count, including an empty partition.
         for sql, count in (

@@ -149,27 +149,27 @@ without origin capture. Its input rows can therefore be read-only."
            (aggregate-window-call-name (getf function :kind))))
 
 (defun make-window-ntile-projector (function total)
-  "Fill one NTILE slot, fixing its bucket count at the first non-NULL input."
+  "Evaluate NTILE's argument once per partition. NIL means unread, +NULL+
+means every result is NULL, and a positive integer is the current bucket."
   (let ((input (getf function :input))
         (slot (getf function :slot))
-        (bucket 0) (rows-in-bucket 0) (bucket-size 0) (larger-buckets 0))
+        (bucket nil) (rows-in-bucket 0) (bucket-size 0) (larger-buckets 0))
     (lambda (row)
-      (setf (aref row slot)
-            (block bucket-value
-              (when (zerop bucket)
-                (let ((count (eval-expr input row)))
-                  (when (eq count +null+) (return-from bucket-value +null+))
-                  (unless (plusp count)
-                    (ereport "22014" "argument of ntile must be greater than zero"))
-                  (multiple-value-bind (size remainder) (floor total count)
-                    (setf bucket 1
-                          larger-buckets (if (plusp size) remainder 0)
-                          bucket-size (max 1 (if (plusp larger-buckets) (1+ size) size))))))
-              (when (> (incf rows-in-bucket) bucket-size)
-                (when (= bucket larger-buckets) (decf bucket-size))
-                (incf bucket)
-                (setf rows-in-bucket 1))
-              bucket)))))
+      (unless bucket
+        (let ((count (eval-expr input row)))
+          (cond ((eq count +null+) (setf bucket +null+))
+                ((not (plusp count))
+                 (ereport "22014" "argument of ntile must be greater than zero"))
+                (t
+                 (multiple-value-bind (size remainder) (floor total count)
+                   (setf bucket 1
+                         larger-buckets (if (plusp size) remainder 0)
+                         bucket-size (max 1 (if (plusp larger-buckets) (1+ size) size))))))))
+      (when (and (not (eq bucket +null+)) (> (incf rows-in-bucket) bucket-size))
+        (when (= bucket larger-buckets) (decf bucket-size))
+        (incf bucket)
+        (setf rows-in-bucket 1))
+      (setf (aref row slot) bucket))))
 
 (defun make-window-peer-end-seeker (store)
   "Return the exclusive peer end row index for each successive output key."
