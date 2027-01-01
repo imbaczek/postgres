@@ -449,19 +449,19 @@ reject_standard_publication() {
     drift_sequence=$((${drift_sequence:-0} + 1))
     drift_log="$TMP/publication-drift-$drift_sequence.log"
     start_standard_worker '' '' '' "$drift_log"
-    expect_publication_rejection "$1" "$drift_log"
+    expect_standard_worker_failure "$1" "$drift_log"
 }
-expect_publication_rejection() {
+expect_standard_worker_failure() {
     attempt=0
     while kill -0 "$WORKER_PID" 2>/dev/null && [ "$attempt" -lt 100 ]; do
         attempt=$((attempt + 1))
         sleep 0.1
     done
     if kill -0 "$WORKER_PID" 2>/dev/null; then
-        echo 'logical-interop: standard subscriber accepted publication drift' >&2
+        echo "logical-interop: standard subscriber kept running, expected $1" >&2
         return 1
     fi
-    if wait "$WORKER_PID"; then echo 'logical-interop: expected publication rejection' >&2; return 1; fi
+    if wait "$WORKER_PID"; then echo "logical-interop: expected worker failure $1" >&2; return 1; fi
     WORKER_PID=
     grep -F "$1" "$2" >/dev/null
 }
@@ -471,7 +471,7 @@ check_standard_membership_drift() {
     ready_slot=$final_slot
     sql "$C_PORT" 'ALTER PUBLICATION interop_pub SET TABLE interop_rows, interop_other WHERE (id>5)' >/dev/null
     sql "$C_PORT" "BEGIN; DELETE FROM interop_other WHERE id=5; INSERT INTO interop_other VALUES (7,70,'after filter'); COMMIT" >/dev/null
-    expect_publication_rejection 'standard publication membership changed' "$TMP/worker.log"
+    expect_standard_worker_failure 'standard publication membership changed' "$TMP/worker.log"
     wait_standard_slot_inactive "$ready_slot"
     test "$(sql "$LISP_PORT" 'SELECT id FROM interop_other WHERE id IN (5,7)')" = 5
     test "$(sql "$LISP_PORT" "SELECT source_lsn FROM pg_lisp_standard_subscriptions WHERE subscription_key='interop_sub'")" = "$barrier_end"
@@ -678,6 +678,43 @@ check_filtered_copy() {
     sql "$source" 'DELETE FROM interop_other WHERE id=-1' >/dev/null
     echo "logical-interop: direction=$direction filtered snapshot and UPDATE entry/exit PASS"
 }
+check_external_entry() {
+    # With a key-only replica identity the C reference can send an UPDATE
+    # crossing the filter as an INSERT with an unchanged TOAST marker.
+    # No old target row exists from which to recover that column.
+    for port in "$C_PORT" "$LISP_PORT"; do
+        sql "$port" 'CREATE TABLE entry_test (id integer PRIMARY KEY, label varchar(20000))' >/dev/null
+    done
+    sql "$C_PORT" "ALTER TABLE entry_test ALTER COLUMN label SET STORAGE EXTERNAL;
+        INSERT INTO entry_test VALUES (-2,'hidden'), (-1,repeat('z',17000)), (1,'seed');
+        CREATE PUBLICATION entry_pub FOR TABLE entry_test WHERE (id > 0)" >/dev/null
+    "$BASE/pg-lisp-subscribe" --mode standard --publication entry_pub \
+        --source-port "$C_PORT" --target-port "$LISP_PORT" --slot entry_sub \
+        --table entry_test >"$TMP/entry.log" 2>&1 &
+    WORKER_PID=$!
+    wait_rows "$LISP_PORT" '1|seed' 'SELECT * FROM entry_test'
+    sql "$C_PORT" "UPDATE entry_test SET id=2,label=repeat('x',17000) WHERE id=-2" >/dev/null
+    wait_rows "$LISP_PORT" '17000' 'SELECT length(label) FROM entry_test WHERE id=2'
+    marker_sql="SELECT source_lsn FROM pg_lisp_standard_subscriptions WHERE subscription_key='entry_sub' AND state='ready'"
+    before=$(sql "$LISP_PORT" "$marker_sql")
+    test -n "$before"
+
+    sql "$C_PORT" "SELECT pg_create_logical_replication_slot('entry_observe','pgoutput')" >/dev/null
+    sql "$C_PORT" "BEGIN; INSERT INTO entry_test VALUES (3,'roll back');
+        UPDATE entry_test SET id=4 WHERE id=-1; COMMIT" >/dev/null
+    # Inspect the independent proto-v1 Insert after its tag and relation OID.
+    # TupleData is N, two fields, text '4', then 'u'.
+    observed=$(sql "$C_PORT" "SELECT count(*) FROM pg_logical_slot_get_binary_changes(
+        'entry_observe',NULL,NULL,'proto_version','1','publication_names','entry_pub')
+        WHERE substring(data,1,1)=decode('49','hex')
+          AND substring(data,6)=decode('4e000274000000013475','hex')")
+    sql "$C_PORT" "SELECT pg_drop_replication_slot('entry_observe')" >/dev/null
+    test "$observed" = 1 || { echo "logical-interop: C did not send the expected unchanged marker" >&2; return 1; }
+    expect_standard_worker_failure 'invalid pgoutput unchanged TOAST marker' "$TMP/entry.log"
+    test "$(sql "$LISP_PORT" "$marker_sql")" = "$before"
+    test "$(sql "$LISP_PORT" 'SELECT count(*) FROM entry_test WHERE id IN (3,4)')" = 0
+    echo 'logical-interop: incomplete filtered INSERT rolled back the entire transaction and preserved progress'
+}
 run_direction() {
     direction=$1
     if [ "$direction" = lisp-to-c ]; then source=$LISP_PORT; target=$C_PORT
@@ -783,6 +820,7 @@ run_direction() {
     verify_final_barrier
     if [ "$direction" = c-to-lisp ]; then
         check_standard_membership_drift
+        check_external_entry
     fi
     echo "logical-interop: direction=$direction PASS"
 }
