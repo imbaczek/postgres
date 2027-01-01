@@ -587,12 +587,12 @@ For supported strict ordered transitions the aggregate has one input."
                       (accumulate-exact-total (average-transition-sum state) value))
                 (incf (average-transition-count state))))))))
 
-(defun step-scalar-aggregate-states (states kinds inputs)
-  "Advance plain, unfiltered scalar states using prebound kinds and the scratch row."
-  (declare (type simple-vector states kinds inputs))
+(defun step-scalar-aggregate-states (states kinds inputs &optional (offset 0))
+  "Step plain scalar transitions after any leading group keys."
+  (declare (type simple-vector states kinds inputs) (type fixnum offset))
   (dotimes (index (length kinds))
     (advance-scalar-aggregate states index (svref states index)
-                              (svref inputs index) (svref kinds index))))
+                              (svref inputs (+ offset index)) (svref kinds index))))
 
 (defun step-aggregate-transition-states (states descriptors inputs offset)
   (loop for descriptor in descriptors for index from 0

@@ -178,6 +178,27 @@ GROUPING-ROWS-EQUAL-P evaluates expressions against source rows instead."
   (loop for i downfrom (1- (length group)) to 0
         always (sql-grouping-value-equal-p (aref group i) (aref row i))))
 
+(defun bind-grouped-aggregate-inputs (keys descriptors)
+  "Prepare one projection in group-key and transition order for the sort.
+Only immutable scalar values can outlive a borrowed input row without a
+copy. Decline the entire projection if any input needs row metadata,
+a filter or a separate aggregate sort."
+  (when (and keys (not *datum-origin-capture*) (not *statement-statistics-store*)
+             (every #'plain-scalar-aggregate-p descriptors))
+    (let* ((inputs (append keys (mapcar (lambda (item) (getf item :input)) descriptors)))
+           (readers (map 'simple-vector
+                         (lambda (input)
+                           (if input
+                               (or (bind-integer-aggregate-expression input)
+                                   (return-from bind-grouped-aggregate-inputs nil))
+                               (constantly +null+)))
+                         inputs))
+           (width (length readers)))
+      (lambda (row)
+        (let ((values (make-array width)))
+          (dotimes (i width values)
+            (setf (svref values i) (funcall (svref readers i) row))))))))
+
 (defun make-sorted-aggregate-iterator (input group-keys descriptors &optional scan-polls-p)
   "Finalize one group per pull, preserving the first row of the next group.
 The current group's transition states are closed before the row is returned,
@@ -206,6 +227,9 @@ including when finalization or input evaluation fails."
          ;; metadata-bearing sort only when datum origins must survive spill.
          (projected-p (and group-keys (not *datum-origin-capture*)))
          (slots (and group-keys (plain-aggregate-slots group-keys descriptors)))
+         (project (unless slots (bind-grouped-aggregate-inputs group-keys descriptors)))
+         (kinds (when (or slots project)
+                  (map 'simple-vector (lambda (item) (getf item :kind)) descriptors)))
          (keys (loop for key in group-keys for position from 1
                      collect (annotate-expression-collation
                               (list (if projected-p :sort-output :col) position :type (expr-type key) :typmod (expr-typmod key))
@@ -234,6 +258,7 @@ including when finalization or input evaluation fails."
                               (let ((slot (svref slots i)))
                                 (setf (svref values i) (if slot (aref row slot) +null+))))
                             (values values t nil)))
+                         ((and project (not *toast-slice-current*)) (values (funcall project row) t nil))
                          ((and read-string-input (not *datum-origin-capture*))
                           (setf (svref (cdr scratch-row) 0) (funcall read-string-input row))
                           (values scratch-row t nil))
@@ -276,6 +301,7 @@ including when finalization or input evaluation fails."
                              (let ((value (svref pending 0)))
                                (unless (eq value :aggregate-filter-rejected)
                                  (append-ordered-aggregate-row (svref states 0) value))))
+                            (kinds (step-scalar-aggregate-states states kinds pending width))
                             (t (step-aggregate-transition-states states descriptors pending width)))
                           (funcall pull-pending)
                        until (and pending keys (not (aggregate-group-prefix-equal-p group pending))))

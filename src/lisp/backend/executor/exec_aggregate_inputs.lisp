@@ -33,6 +33,13 @@ Decline the entire expression if a child needs the general evaluator."
       (cond
         ((simple-scalar-expression-p expression t (if window-input-p :native-integer-calls t))
          (bind-simple-scalar-expression expression :row))
+        ((member (first expression) '(:and :or))
+         (bind-row-boolean-operation (first expression) (bind-child (second expression))
+                                     (bind-child (third expression))))
+        ((eq (first expression) :not)
+         (let ((read-value (bind-child (second expression))))
+           (when read-value
+             (lambda (row) (sql-3val-not (funcall read-value row))))))
         ((eq (first expression) :case)
          (let ((otherwise (bind-child (third expression)))
                (branches (loop for (condition then) in (second expression)

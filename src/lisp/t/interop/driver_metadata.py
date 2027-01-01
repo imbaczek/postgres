@@ -94,6 +94,13 @@ def check_boolean_aggregates(peers):
         "SELECT bool_and(false),every(true),bool_or(true) WHERE false",
         "SELECT every((SELECT bool_or(d.b) FROM (VALUES(true),(NULL)) d(b)))",
         "SELECT i/3,bool_and(b),bool_or(b),every(b) " + source + " GROUP BY i/3 ORDER BY 1",
+        "SELECT i/3,bool_and(b OR i<0),every(NOT b),sum(i+1),count(*) " + source +
+        " GROUP BY i/3 ORDER BY 1",
+        "SELECT (i%2)::bigint, min(i+1), bool_or(b AND i>=0), bool_and(i=0 OR 42/i>1) "
+        + source + " GROUP BY (i%2)::bigint ORDER BY 1",
+        "SELECT x%17, count(*),every(y),sum(x+2),bool_or(NOT y),min(x),max(x) FROM "
+        "(SELECT g AS x, CASE WHEN g%7=0 THEN NULL ELSE g<99 END AS y FROM generate_series(1,201) t(g)) d "
+        "GROUP BY x%17 ORDER BY 1",
         "SELECT bool_and(DISTINCT b ORDER BY b),bool_or(b ORDER BY i DESC),every(b) " + source,
         "SELECT every(b) FILTER (WHERE b IS NOT FALSE), bool_or(b) FILTER (WHERE b IS NOT TRUE), "
         "bool_and(b) FILTER (WHERE b IS UNKNOWN) " + source,

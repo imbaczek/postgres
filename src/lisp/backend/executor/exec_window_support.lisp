@@ -57,9 +57,7 @@ also accepts any direct column or constant because it only tests for NULL."
          ;; Like bool_accum and bool_accum_inv, keep both the non-NULL
          ;; count and the true count. The integer frame already tracks both
          ;; if true contributes one, false zero and SQL NULL neither.
-         (let ((read-value (if (member (first input) '(:col :const :parameter))
-                               (bind-simple-scalar-expression input :row)
-                               (bind-integer-comparison-value input))))
+         (let ((read-value (bind-integer-aggregate-expression input t)))
            (when read-value
              (lambda (row)
                (sql-strict-let ((value (funcall read-value row)))

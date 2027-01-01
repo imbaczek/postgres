@@ -1655,6 +1655,33 @@
                        always (and (equalp (funcall project row) (vector 42 expected))
                                    (eq v (aref row 1)))))))))
 
+(cl-spec:defproperty bound-group-inputs-preserve-sql-truth-values
+    ((a (range integer -50000 50000)) (b (range integer -50000 50000)))
+  (:about bind-grouped-aggregate-inputs aggregate-input-row)
+  (:trials (:normal 64))
+  (let* ((keys '((:binop "/" (:col 1 :type :int4) (:const 32 :type :int4) :type :int4)))
+         (descriptors '((:kind :count)
+                        (:kind :sum :input (:col 2 :type :int8))
+                        (:kind :bool-and :input (:not (:col 3 :type :bool) :type :bool))
+                        (:kind :bool-or :input
+                         (:or (:col 3 :type :bool)
+                          (:binop "<" (:col 2 :type :int8) (:const 5 :type :int8) :type :bool) :type :bool))))
+         (rows (list (vector a b nil) (vector +null+ b t) (vector b +null+ +null+)
+                     (vector b a +null+) (vector a +null+ nil)))
+         (scratch (make-array 3))
+         (read-row (bind-grouped-aggregate-inputs keys descriptors)))
+    ;; Sort retains all projected rows, even after the input vector is reused.
+    (equalp (mapcar (lambda (row) (funcall read-row (replace scratch row))) rows)
+            (mapcar (lambda (row) (aggregate-input-row row keys descriptors)) rows))))
+
+(rove:deftest scalar-group-keys-and-arguments-share-evaluation-order
+    (unit-check-property 'bound-group-inputs-preserve-sql-truth-values :seed 3653)
+  (rove:ok (null (bind-grouped-aggregate-inputs
+                  '((:col 1 :type :int4))
+                  '((:kind :count :aggregate-filter (:const nil :type :bool))))))
+  (let ((*datum-origin-capture* t))
+    (rove:ok (null (bind-grouped-aggregate-inputs '((:col 1 :type :int4)) '((:kind :count)))))))
+
 (cl-spec:defproperty scalar-aggregate-readers-match-expression-evaluation
     ((a (range integer -50000 50000)) (b (range integer -50000 50000)))
   (:about bind-ungrouped-scalar-inputs aggregate-input-row)

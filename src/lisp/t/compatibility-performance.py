@@ -333,6 +333,9 @@ def booleans(peers):
                       f"CASE WHEN i%11=0 THEN NULL ELSE i::bigint END FROM generate_series(1,{n}) t(i)")
     for name, sql, count, repeats, new in (
         ("plain-sum", "SELECT sum(i),min(j),max(i),count(b) FROM flags", 1, 24, False),
+        ("plain-expr", "SELECT sum(i+7),min(j-3),max(i),count(j%9) FROM flags", 1, 16, False),
+        ("group-expr", "SELECT j%23,sum(i+7),min(j-3),max(i),count(*) FROM flags "
+                       "GROUP BY j%23 ORDER BY 1", 24, 8, False),
         ("moving-sum", "SELECT sum(j) OVER w, min(i) OVER w FROM flags "
                        "WINDOW w AS (ORDER BY i RANGE 128 PRECEDING) ORDER BY i", n, 2, False),
         ("plain-bool", "SELECT bool_and(b),bool_or(NOT b),every(j>0) FROM flags", 1, 24, True),

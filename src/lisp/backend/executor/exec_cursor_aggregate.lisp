@@ -51,20 +51,13 @@ Stored routines still resolve their descriptor for every invocation."
           (:octets (lambda (row) (native-length-inline-value (aref row slot) :octets)))
           (:characters (lambda (row) (native-length-inline-value (aref row slot) :characters))))))))
 
-(defun prepare-aggregate-integer-expression-reader (expression)
-  "Bind the checked scalar evaluator for a typed integer expression over a row."
-  (when (and (member (first expression) '(:binop :cast :unary :col :const))
-             (member (expr-type expression) '(:int2 :int4 :int8))
-             (simple-scalar-expression-p expression t t))
-    (bind-simple-scalar-expression expression :row)))
-
 (defun make-ungrouped-sum-iterator (input expression type &optional scan-polls-p)
   "Pull, evaluate and step one unordered SUM without an intermediate row.
 SCAN-POLLS-P means INPUT checks for interrupts during each pull."
   (let ((done nil)
         (evaluate-input (or (prepare-sum-routine-column-reader expression)
                             (prepare-aggregate-length-column-reader expression)
-                            (prepare-aggregate-integer-expression-reader expression))))
+                            (bind-integer-aggregate-expression expression))))
     (labels ((read-value (input-polls-p)
                (multiple-value-bind (row present origins toast-context presence)
                    (if input-polls-p
@@ -147,7 +140,7 @@ Return a second value indicating whether evaluation needs row context."
                      (let ((input (getf descriptor :input)))
                        (when input
                          (or (prepare-aggregate-length-column-reader input)
-                             (prepare-aggregate-integer-expression-reader input)
+                             (bind-integer-aggregate-expression input)
                              (progn
                                (setf needs-context t)
                                (lambda (row) (eval-expr input row)))))))

@@ -79,7 +79,7 @@ Aggregate values can still be shared across peers and need their own copy."
 
 (defun bind-window-aggregate-inputs (aggregates)
   "Reuse the argument vector until the transition step consumes it.
-Bind checked integer operations once per stage. Other inputs still need
+Bind integer and Boolean operations once per stage. Other inputs still need
 ordinary evaluation and a private copy if retained by the transition."
   (when aggregates
     (labels ((bind-expression (expression)
@@ -88,8 +88,7 @@ ordinary evaluation and a private copy if retained by the transition."
                (let* ((input (getf descriptor :input))
                       (filter (getf descriptor :aggregate-filter))
                       (read-value (cond ((null input) (constantly +null+))
-                                        ((and (member (expr-type input) '(:int2 :int4 :int8))
-                                              (bind-expression input)))
+                                        ((bind-expression input))
                                         (t (lambda (row) (copy-query-datum (eval-expr input row)))))))
                  (if filter
                      (let ((test (or (bind-expression filter) (lambda (row) (aggregate-filter-passes-p filter row)))))
