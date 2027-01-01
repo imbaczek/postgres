@@ -127,6 +127,17 @@ def verify_logins(db):
                                  user='parent_owner', autocommit=True) as peer:
                 peer.execute(command)
     with closing(RawConnection(db.server.port, user='grantee')) as held:
+        for forbidden in ('ANALYZE tree; SELECT 1',
+                          'VACUUM tree; CREATE TABLE forbidden(id int)',
+                          'BEGIN', 'SET ROLE postgres',
+                          'GRANT MAINTAIN ON tree TO outsider'):
+            try:
+                held.query(forbidden)
+            except WireError as error:
+                assert error.sqlstate == '42501', (forbidden, error)
+            else:
+                raise AssertionError(('maintenance login ran', forbidden))
+        assert not db.local.query("SELECT relname FROM pg_class WHERE relname='forbidden'")
         held.query('ANALYZE tree')
         db("REVOKE MAINTAIN ON tree FROM grantee")
         try:
