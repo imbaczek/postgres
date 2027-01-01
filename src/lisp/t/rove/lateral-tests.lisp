@@ -37,6 +37,39 @@
               WHERE r.ordinality > 1
             ) SELECT * FROM q ORDER BY factor, ordinality"))))
 
+(cl-spec:defproperty from-unnest-zips-to-the-longest-input
+    ((left (range integer 0 12)) (right (range integer 0 12)))
+  (:about analyze-from-function-target)
+  (:trials (:normal 64))
+  (let* ((sql (format nil "SELECT * FROM unnest('{~{~d~^,~}}'::int[], '{~{~d~^,~}}'::bigint[]) WITH ORDINALITY AS u(a,b,n)"
+                      (loop for i from 1 to left collect i)
+                      (loop for i from 1 to right collect (- i))))
+         (expected (loop for i from 1 to (max left right)
+                         collect (list (if (<= i left) i +null+) (if (<= i right) (- i) +null+) i))))
+    (equal expected (subquery-test-rows sql))))
+
+(rove:deftest from-unnest-preserves-positions-and-resets-for-each-outer-row
+    (unit-check-property 'from-unnest-zips-to-the-longest-input :seed 3630)
+  (rove:ok (equal (list (list 2 2 12 1) (list 2 +null+ 22 2)
+                        (list 3 3 13 1) (list 3 +null+ 23 2))
+                  (subquery-test-rows
+                   "WITH q AS MATERIALIZED (
+                        SELECT i, v, w, ordinality FROM generate_series(2,3) g(i)
+                        CROSS JOIN unnest(ARRAY[i], ARRAY[i+10,i+20]) WITH ORDINALITY AS u(v,w)
+                      ) SELECT * FROM q ORDER BY i, ordinality")))
+  (rove:ok (equal (list (list +null+ "x" +null+) (list +null+ +null+ 2))
+                  (subquery-test-rows
+                   "SELECT * FROM unnest(NULL::int[], ARRAY['x'], ARRAY[NULL,2]) AS u(x,y,z)")))
+  (dolist (case '(("SELECT * FROM pg_catalog.unnest(ARRAY[1],ARRAY[2])" "42883")
+                  ("SELECT unnest(ARRAY[1],ARRAY[2])" "42883")
+                  ("SELECT * FROM unnest(DISTINCT ARRAY[1],ARRAY[2])" "42883")
+                  ("SELECT * FROM unnest(ARRAY[1],ARRAY[2]) AS u(a int,b int)" "42601")
+                  ("SELECT * FROM unnest(ARRAY[1],NULL)" "42725")
+                  ("SELECT * FROM unnest(ARRAY[1],ARRAY[2]) AS u(a,b,c)" "42P10")
+                  ("SELECT unnest FROM unnest(ARRAY[1],ARRAY[2])" "42702")))
+    (rove:ok (signals-sqlstate-p (second case) (prepare-select (first (parse-statements (first case)))))
+             (first case))))
+
 (rove:deftest lateral-scope-and-join-restrictions
     (dolist (case
                 '(("SELECT * FROM pg_get_publication_tables(sum(1)::text)" "42803")

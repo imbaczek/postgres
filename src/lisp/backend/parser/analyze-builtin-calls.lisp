@@ -46,20 +46,22 @@
 
 (defun analyze-scalar-builtin (name candidates arguments decorated-p &optional raw-call)
   "Resolve a scalar signature and apply its constant coercion policy."
-  (when (and (scalar-builtin-iterator (first candidates))
-             (atom (scalar-builtin-result-type (first candidates)))
-             (or (not *select-set-functions-allowed-p*) *inside-aggregate-input-p*
-                 (some #'analyzed-expression-contains-set-p arguments)))
-    (ereport "0A000" "~a"
-             (if *analyzing-call-arguments-p*
-                 "set-returning functions are not allowed in CALL arguments"
-                 "set-returning functions are not allowed in this context")))
   (let* ((builtin (resolve-scalar-builtin name candidates arguments))
+         (display-name name)
          (name (or (scalar-builtin-name builtin) name))
          (*defer-function-constant-coercion-p*
            (ecase (scalar-builtin-defer-decorated-coercion-p builtin)
              ((t) decorated-p)
              ((nil) *defer-function-constant-coercion-p*))))
+    (when (and (scalar-builtin-iterator builtin) (atom (scalar-builtin-result-type builtin)))
+      (when (and arguments (in-unknown-constant-p (first arguments)))
+        (reject-ambiguous-unnest-input name display-name))
+      (when (or (not *select-set-functions-allowed-p*) *inside-aggregate-input-p*
+                (some #'analyzed-expression-contains-set-p arguments))
+        (ereport "0A000" "~a"
+                 (if *analyzing-call-arguments-p*
+                     "set-returning functions are not allowed in CALL arguments"
+                     "set-returning functions are not allowed in this context"))))
     (let ((inputs
             (case (scalar-builtin-implicit-arguments-p builtin)
               ((:admin :identity) arguments)

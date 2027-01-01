@@ -26,7 +26,7 @@
                               (pg-column-name (aref (getf source :columns) (- slot offset 1))))))
         finally (ereport "0A000" "cannot serialize view column slot ~d" slot)))
 
-(defun render-view-from-routine (call render-input)
+(defun render-view-from-routine (call render-input set-functions)
   "Render a FROM function with its argument references to the containing SELECT."
   (let ((*view-definition-outer-scopes* (cons render-input *view-definition-outer-scopes*)))
     (labels ((render (expression)
@@ -38,18 +38,27 @@
                       (ereport "0A000" "cannot serialize routine argument at outer level ~d" level))
                     (funcall renderer outer)))
                 (lambda (descriptor) (render-view-sublink descriptor #'render)))))
-      (if (member (first call) '(:func :set-func :single-record))
-          (catalog-render-expression-call call #'render)
-          (render call)))))
+      (cond
+        ;; Recombine the split calls for FROM ... WITH ORDINALITY. A
+        ;; qualified multi-argument pg_catalog.unnest would fail on reload.
+        ((and (eq (first call) :set-func) (rest set-functions)
+              (equal (second call) "unnest"))
+         (format nil "unnest(~{~a~^, ~})"
+                 (loop for function in set-functions collect (render (first (third function))))))
+        ((member (first call) '(:func :set-func :single-record))
+         (catalog-render-expression-call call #'render))
+        (t (render call))))))
 
 (defun write-view-definition-relation (stream source alias render-input)
-  (let ((table (getf source :table))
-        (routine (or (getf (getf source :subquery-prepared) :ordinality-call)
-                     (find-if (lambda (call)
-                                (or (getf (cdddr call) :materialize-routine-set-p)
-                                    (getf (cdddr call) :expected-record-fields)))
-                              (getf (getf source :subquery-prepared) :set-functions))))
-        (depth (length *view-definition-outer-scopes*)))
+  (let* ((table (getf source :table))
+         (subquery (getf source :subquery-prepared))
+         (set-functions (getf subquery :set-functions))
+         (routine (or (getf subquery :ordinality-call)
+                      (find-if (lambda (call)
+                                 (or (getf (cdddr call) :materialize-routine-set-p)
+                                     (getf (cdddr call) :expected-record-fields)))
+                               set-functions)))
+         (depth (length *view-definition-outer-scopes*)))
     (cond ((getf source :cte)
            (format stream "~a" (catalog-sql-quote-ident (getf source :name))))
           ((plusp (pg-class-oid table))
@@ -58,7 +67,7 @@
                    (sql-relation-schema table)
                    (catalog-sql-quote-ident (pg-class-name table))))
           (routine
-           (let ((sql (render-view-from-routine routine render-input))
+           (let ((sql (render-view-from-routine routine render-input set-functions))
                  (ordinality (getf source :ordinality)))
              (when (getf source :lateral-reference) (write-string "LATERAL " stream))
              (cond ((and ordinality
@@ -69,13 +78,12 @@
                     (write-string sql stream)
                     (when ordinality (write-string " WITH ORDINALITY" stream))))))
           (t
-           (let* ((query (getf source :subquery-prepared))
-                  (names (or (view-definition-derived-field-names source)
+           (let* ((names (or (view-definition-derived-field-names source)
                              (loop for slot from 1 to (getf source :width)
                                    collect (format nil "c~d" slot))))
                   (*view-definition-outer-scopes*
                     (cons render-input *view-definition-outer-scopes*))
-                  (sql (and query (render-view-query-body query names))))
+                  (sql (and subquery (render-view-query-body subquery names))))
              (unless sql (ereport "0A000" "cannot serialize view subquery source"))
              (format stream "~a(~a)" (if (getf source :lateral-reference) "LATERAL " "") sql))))
     (format stream " AS r~d_~d" depth alias)

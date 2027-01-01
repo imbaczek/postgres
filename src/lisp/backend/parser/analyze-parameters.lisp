@@ -74,6 +74,12 @@
     (setf (gethash key *prepared-coercions*) value))
   value)
 
+(defun reject-ambiguous-unnest-input (builtin-name &optional (name builtin-name))
+  "Keep C's ambiguity for unknown literals and parameters even though the
+native catalog lacks the tsvector and anymultirange overloads of unnest."
+  (when (equal builtin-name "unnest")
+    (ereport "42725" "function ~a(unknown) is not unique" name)))
+
 (defun resolve-deferred-query-parameter (input type table &optional builtin-name)
   "Assign the selected type to a previously untyped parameter occurrence."
   (let* ((collate-p (eq (first input) :collate))
@@ -84,9 +90,7 @@
     (case type
       (:any (report-unresolved-query-parameter number))
       ((:anyarray :anyelement)
-       ;; C also has unnest(tsvector) and unnest(anymultirange).
-       (when (equal builtin-name "unnest")
-         (ereport "42725" "function unnest(unknown) is not unique"))
+       (reject-ambiguous-unnest-input builtin-name)
        (ereport "42804" "could not determine polymorphic type because input has type unknown")))
     (when (and inferred (not (eq inferred type)))
       (ereport "42P08" "inconsistent types deduced for parameter $~d" number))

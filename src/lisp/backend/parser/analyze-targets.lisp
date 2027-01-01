@@ -27,16 +27,14 @@
                           (second direct-column))
                       0))))
 
-(defun analyze-from-function-target (target scope)
+(defun analyze-from-call (raw alias definitions scope)
   "Analyze a top-level FROM call and attach any caller-supplied record descriptor."
-  (let* ((analyzed (analyze-target (list :expr (second (getf target :expr))
-                                         :alias (getf target :function-alias)) scope))
+  (let* ((analyzed (analyze-target (list :expr raw :alias alias) scope))
          (call (getf analyzed :expr))
          (properties (when (member (first call) '(:func :set-func)) (cdddr call)))
          (signature (getf properties :routine-signature))
          (stored-set-p (and (eq (first call) :set-func) signature))
-         (declared-fields (getf properties :fields))
-         (definitions (getf target :column-definitions)))
+         (declared-fields (getf properties :fields)))
     (when (if (eq (first call) :set-func)
               (some #'analyzed-expression-contains-set-p (third call))
               (analyzed-expression-contains-set-p call))
@@ -74,6 +72,22 @@
                 (getf analyzed :table-oid) 0
                 (getf analyzed :attnum) 0)
           (list analyzed)))))
+
+(defun analyze-from-function-target (target scope)
+  "Expand an undecorated FROM unnest like transformRangeFunction in parse_clause.c.
+ProjectSet advances the single-argument calls together and pads short arrays
+with NULL. Qualified and decorated calls go through ordinary lookup."
+  (let ((raw (second (getf target :expr)))
+        (definitions (getf target :column-definitions)))
+    (if (and (eq (first raw) :func) (equal (second raw) "unnest")
+             (rest (third raw)) (null (cdddr raw)))
+        (progn
+          (when definitions
+            (ereport "42601" "UNNEST() with multiple arguments cannot have a column definition list"))
+          (loop for arg in (third raw)
+                append (analyze-from-call (list :func "unnest" (list arg) :schema "pg_catalog")
+                                          "unnest" nil scope)))
+        (analyze-from-call raw (getf target :function-alias) definitions scope))))
 
 (defun sql-composite-call-fields (raw scope)
   "Resolve fields without adding an executable call before the expanded fields."

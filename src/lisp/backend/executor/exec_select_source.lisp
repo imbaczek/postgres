@@ -88,7 +88,7 @@ count the ordinality column before checking for too many aliases."
          (targets (derived-source-targets (getf prepared :targets) (getf query :column-aliases)
                                           alias ordinality))
          (table (or view (make-query-target-table targets (or alias "*SELECT*"))))
-         (scalar-function-p (and (not ordinality) (getf query :from-function)
+         (scalar-function-p (and (null (rest targets)) (getf query :from-function)
                                  (getf (first (getf prepared :targets)) :scalar-function-p))))
     (list :name alias :alias alias :table table :offset offset
           :width (length targets) :columns (pg-class-columns table)

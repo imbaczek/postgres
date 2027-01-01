@@ -4,6 +4,7 @@ from pathlib import Path
 from subqueries import QueryConnection
 import database_ddl
 import dml_arbiters
+import driver_metadata
 import dml_copy
 import dml_foreign_keys
 import information_schema
@@ -246,6 +247,7 @@ def check(reference, native, base, socket):
                 print(f"dml: {index}: PASS", flush=True)
         assert not failures, failures
         dml_arbiters.check(peers)
+        driver_metadata.check(peers)
         # FOR ALL TABLES requires ordinary tables. COPY adds a partition tree.
         publication_filters.check(peers)
         dml_copy.check(peers)
@@ -267,6 +269,7 @@ def check_restart(reference, native, base, socket):
     peers = [QueryConnection(port, "dml-restart") for port in (reference, native)]
     try:
         dml_arbiters.check_restart(peers)
+        driver_metadata.check_saved(peers)
         dml_copy.check_restart(peers)
         dml_foreign_keys.check_restart(peers)
         information_schema.check_restart(peers)
