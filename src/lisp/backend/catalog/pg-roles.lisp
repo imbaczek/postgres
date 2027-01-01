@@ -2,9 +2,15 @@
 
 (in-package #:pg)
 
+(defconstant +pg-read-all-data-role-oid+ 6181)
+(defconstant +pg-write-all-data-role-oid+ 6182)
+
 (defconstant +pg-read-all-stats-role-oid+ 3375)
 
 (defconstant +pg-maintain-role-oid+ 6337)
+
+(defconstant +sql-maintain-privilege+ #x4000
+  "The MAINTAIN bit in PostgreSQL's ACL mask.")
 
 (defun authentication-committed-role (user)
   (and *catalog* (gethash user (catalog-roles *catalog*))))
@@ -17,8 +23,8 @@
   "Include predefined identities. Pass NIL for CHANGES to see only committed roles."
   (let ((roles (and catalog (catalog-roles catalog))))
     (append (loop for (oid name) in `((6171 "pg_database_owner")
-                                      (6181 "pg_read_all_data")
-                                      (6182 "pg_write_all_data")
+                                      (,+pg-read-all-data-role-oid+ "pg_read_all_data")
+                                      (,+pg-write-all-data-role-oid+ "pg_write_all_data")
                                       (3373 "pg_monitor")
                                       (3374 "pg_read_all_settings")
                                       (,+pg-read-all-stats-role-oid+ "pg_read_all_stats")
@@ -75,6 +81,24 @@
                           (push granted pending)))
     nil))
 
+(defun sql-inherited-role-oids (role memberships)
+  "List roles providing privileges, nearest first and siblings in member-role
+index order. Unlike a single membership predicate, a GRANT needs the first
+usable grantor. Maintenance can reuse this closure across an entire tree."
+  (let ((queue (make-array 8 :adjustable t :fill-pointer 0))
+        (seen (make-hash-table :test #'eql))
+        (memberships (sort (copy-list memberships) #'< :key #'second)))
+    (setf (gethash role seen) t)
+    (vector-push-extend role queue)
+    (loop for index from 0
+          while (< index (length queue))
+          do (let ((candidate (aref queue index)))
+               (loop for (nil granted grantee nil nil inherit-p) in memberships
+                     when (and inherit-p (eql grantee candidate) (not (gethash granted seen)))
+                       do (setf (gethash granted seen) t)
+                          (vector-push-extend granted queue))))
+    queue))
+
 (defun sql-roles-rows ()
   "Project the supported role attributes and C defaults without exposing verifiers."
   (loop for role in (sql-visible-roles)
@@ -97,16 +121,18 @@
                   ((equal name "postgres") +bootstrap-role-oid+))
             (if role (pg-role-superuser-p role) (equal name "postgres")))))
 
-(defun role-may-maintain-relations-p ()
-  "Check the current SQL role under catalog exclusion.
-All supported databases and relations belong to the bootstrap role.
-MAINTAIN is available through pg_maintain. SET-only grants do not count."
+(defun role-may-maintain-relations-p (&optional table)
+  "Use committed role membership and the current relation ACL for manual work."
   (multiple-value-bind (user superuser-p) (sql-current-role-identity)
-    (or superuser-p (eql user +bootstrap-role-oid+)
+    (or superuser-p
         (and user
-             (let ((memberships (sql-role-memberships)))
-               (or (sql-role-membership-p user +bootstrap-role-oid+ :usage memberships)
-                   (sql-role-membership-p user +pg-maintain-role-oid+ :usage memberships)))))))
+             (let* ((roles (sql-visible-roles *catalog* nil))
+                    (memberships (sql-role-memberships roles))
+                    (inherited (sql-inherited-role-oids user memberships)))
+               (or (and table
+                        (table-privilege-p table inherited +sql-maintain-privilege+))
+                   (and (null table)
+                        (find +pg-maintain-role-oid+ inherited))))))))
 
 (defun current-user-name ()
   (if *backend* (backend-startup-user *backend*) "postgres"))

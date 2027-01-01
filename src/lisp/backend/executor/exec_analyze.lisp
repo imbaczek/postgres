@@ -53,7 +53,7 @@ worker skips busy heaps and yields to a waiter after deadlock_timeout."
      node
      (lambda ()
        (let ((current (with-catalog-read-lock
-                        (check-manual-maintenance-permission)
+                        (check-manual-maintenance-permission (admitted-partition-table table))
                         (admitted-partition-table table))))
          (with-registered-table (current registered-node xid :read)
            (analyze-locked-relation current registered-node)))))))
@@ -63,7 +63,7 @@ worker skips busy heaps and yields to a waiter after deadlock_timeout."
   (with-catalog-read-lock
     (let ((parent (find-table-by-oid oid)))
       (when (and parent (pg-class-partitioning parent))
-        (check-manual-maintenance-permission)
+        (check-manual-maintenance-permission parent)
         (let* ((children (partition-children parent))
                (dependencies (mapcar #'capture-maintenance-owner children))
                (readers (loop for child in children
@@ -121,7 +121,7 @@ descriptor after those readers and maintenance gates are released."
                               (unless (partition-analyze-capture-current-p
                                        parent children dependencies)
                                 (return-from retry))
-                              (check-manual-maintenance-permission))
+                              (check-manual-maintenance-permission parent))
                           (unless (with-catalog-read-lock
                                     (partition-parent-analyze-needed-p parent children))
                             (return-from analyze-partitioned-relation nil))
@@ -151,7 +151,7 @@ Collect warnings here so that no client I/O occurs under catalog exclusion."
   (with-catalog-read-lock
     (let ((targets nil) (warnings nil))
       (flet ((consider (table)
-               (if (role-may-maintain-relations-p)
+               (if (role-may-maintain-relations-p table)
                    (push table targets)
                    (push (maintenance-permission-warning operation (pg-class-name table))
                          warnings))))
@@ -185,12 +185,12 @@ FULL publishes rewritten storage separately for each relation."
 (defun current-maintenance-table (original)
   "Refresh the descriptor by identity after an earlier target or concurrent DDL."
   (with-catalog-read-lock
-    (check-manual-maintenance-permission)
     (let ((current (lookup-table-by-name (pg-class-name original)))
           (oid (pg-class-oid original)))
-      (if (and current (= (pg-class-oid current) oid))
-          current
-          (find-table-by-oid oid)))))
+      (let ((resolved (if (and current (= (pg-class-oid current) oid))
+                          current (find-table-by-oid oid))))
+        (when resolved (check-manual-maintenance-permission resolved))
+        resolved))))
 
 (defun warn-vanished-maintenance-table (stream original operation)
   (send-notice stream

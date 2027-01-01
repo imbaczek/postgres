@@ -37,8 +37,11 @@
     ;; Every command still passes the cluster recovery guard before dispatch.
     ;; A failed transaction exits above without executing any command.
     (recovery-check-statement ast)
+    (when (backend-maintenance-only-p *backend*)
+      (check-rewind-sql-statements (list ast)))
     (when (and (backend-savepoints *backend*)
                (not (foreign-key-rename-ddl-p ast))
+               (not (and (eq type :alter-table) (eq (getf ast :action) :owner)))
                (not (partition-catalog-ddl-p ast))
                (not (and (member type '(:set :reset))
                          (member (getf ast :name) *session-local-setting-names* :test #'string-equal)))
@@ -47,7 +50,7 @@
                                    :declare-cursor :fetch-cursor :move-cursor :close-cursor
                                    :set-constraints :show :deallocate :begin :commit :rollback
                                    :create-function :alter-function :comment-function :drop-function :call :do
-                                   :grant-role-membership :revoke-role-membership :language-acl))))
+                                   :grant-role-membership :revoke-role-membership :language-acl :table-acl))))
       (abort-transaction-block)
       (ereport "0A000" "statement is unsupported inside an active savepoint"))
     (when (concurrent-index-ddl-p ast)

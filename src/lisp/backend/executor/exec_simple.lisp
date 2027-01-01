@@ -57,7 +57,7 @@ precondition under the write and catalog locks, after acquiring the gates."
 (defun ddl-p (ast)
   (member (getf ast :type)
           '(:create-table :drop-table :create-view :drop-view :create-index :drop-index
-            :create-function :alter-function :drop-function :comment-function :language-acl :alter-index :alter-table :create-sequence :alter-sequence
+            :create-function :alter-function :drop-function :comment-function :language-acl :table-acl :alter-index :alter-table :create-sequence :alter-sequence
             :drop-sequence :apply-sequence-state
             :create-publication :alter-publication
             :drop-publication)))

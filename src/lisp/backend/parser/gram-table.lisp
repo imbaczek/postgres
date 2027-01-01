@@ -371,8 +371,15 @@ table actually has TOAST storage. Never put it in the stored options."
        (ereport "0A000" "unsupported table constraint")))))
 
 (defun parse-alter-table (p)
-  (let ((if-exists (match-if-exists p))
-        (table (parse-public-ddl-relation p)))
+  (let* ((if-exists (match-if-exists p))
+         (only-p (match-kw p "only"))
+         (table (parse-public-ddl-relation p)))
+    (when (match-kw p "owner")
+      (expect-kw p "to")
+      (return-from parse-alter-table
+        (list :type :alter-table :table table :if-exists if-exists
+              :action :owner :owner (parse-sql-role-specifier p))))
+    (when only-p (ereport "0A000" "ALTER TABLE ONLY is supported for OWNER TO"))
     (let ((actions (list (parse-alter-table-action p))))
       (loop while (match-punct p #\,)
             do (push (parse-alter-table-action p) actions))

@@ -36,7 +36,7 @@ under their exclusive build gates. ATTACH can replace both as we wait."
    (lambda ()
      (with-write-lock
        (setf table (admitted-partition-table table))
-       (check-manual-maintenance-permission)
+       (check-manual-maintenance-permission table)
        (let ((indexes (table-indexes table)))
          (list (pg-class-relfilenode table)
                indexes

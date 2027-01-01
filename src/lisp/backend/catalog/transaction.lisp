@@ -108,7 +108,7 @@ Return OBJECT and its sequence dependency snapshot for logical capture."
          (change (when (or (null entry) prior-change)
                    (case metadata-change
                      (:row-array (or prior-change :row-array))
-                     (:reloptions :reloptions))))
+                     ((:reloptions :privileges) :locked-metadata))))
          (sequence-dependencies
            (when object
              (case kind

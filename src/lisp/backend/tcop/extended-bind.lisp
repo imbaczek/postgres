@@ -48,7 +48,7 @@
       (ereport "42P05" "prepared statement already exists"))
     (let* ((statements (parse-statements sql :collect-statement-text-p *statement-statistics-store*))
            (ast (first statements))
-           (concurrent (concurrent-index-ddl-p ast))
+           (concurrent (or (concurrent-index-ddl-p ast) (eq (getf ast :type) :vacuum)))
            ;; With no expression to analyze, keep the declared OIDs verbatim.
            (types (if ast (extended-initial-parameter-types ast oids) (coerce oids 'vector))))
       (check-rewind-sql-statements statements)
@@ -57,7 +57,7 @@
       (unless (or (null ast) concurrent (extended-catalog-ddl-p ast)
                   (member (getf ast :type)
                           '(:insert :update :delete :merge :select :do :call :copy-from :declare-cursor
-                            :fetch-cursor :move-cursor :deallocate :show :reset :explain))
+                            :fetch-cursor :move-cursor :deallocate :show :reset :explain :analyze))
                   (and (eq (getf ast :type) :set)
                        (not (getf ast :transaction-options-p))
                        (not (getf ast :session-characteristics-p))))
@@ -146,7 +146,8 @@
     (let* ((statement (gethash name (extended-query-state-statements state)))
            (*prepared-coercions* (when statement (extended-statement-coercions statement)))
            (*record-prepared-coercions-p* nil)
-           (concurrent (and statement (concurrent-index-ddl-p (extended-statement-ast statement)))))
+           (concurrent (and statement (or (concurrent-index-ddl-p (extended-statement-ast statement))
+                                          (eq (getf (extended-statement-ast statement) :type) :vacuum)))))
       (unless statement (ereport "26000" "prepared statement does not exist"))
       (publish-backend-activity-query *backend* (extended-statement-activity-text statement) :immutable-p t)
       (when (eq (backend-state *backend*) :aborted)

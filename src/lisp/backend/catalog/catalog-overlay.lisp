@@ -8,7 +8,7 @@
   object
   sequence-dependencies
   index-routine-bindings
-  (metadata-change nil :type (member nil :row-array :reloptions)))
+  (metadata-change nil :type (member nil :row-array :locked-metadata)))
 
 (defstruct (catalog-transaction (:constructor make-catalog-transaction (database)))
   (database nil :read-only t)

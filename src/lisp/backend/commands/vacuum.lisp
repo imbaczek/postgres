@@ -4,10 +4,9 @@
 
 (define-condition maintenance-permission-lost (error) ())
 
-(defun check-manual-maintenance-permission ()
-  "Abort this target if a grant changed during admission.
-Report the warning only after unwinding the relation gates and catalog lock."
-  (unless (role-may-maintain-relations-p)
+(defun check-manual-maintenance-permission (table)
+  "Recheck the current descriptor after admission and each maintenance wait."
+  (unless (role-may-maintain-relations-p table)
     (error 'maintenance-permission-lost)))
 
 (defun vacuum-data-oldest-xmin (&optional exclude-snapshot)
@@ -316,7 +315,7 @@ Recollect the affected grant before scanning or publishing statistics."
                               (return-from retry))))
                         (admit ()
                           (verify)
-                          (check-manual-maintenance-permission)))
+                          (check-manual-maintenance-permission table)))
                  (unless heap-result
                    (setf heap-result
                          (vacuum-catalog-relation table (lambda () (table-indexes table))

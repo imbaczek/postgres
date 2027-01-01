@@ -16,6 +16,8 @@
   (database "postgres")
   database-oid
   (startup-user "postgres")
+  ;; Set at admission. Later grants cannot widen a maintenance-only session.
+  maintenance-only-p
   ;; Published only once SCRAM has verified the startup role.
   authenticated-system-user
   (replication-mode nil)

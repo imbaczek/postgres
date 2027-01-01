@@ -30,7 +30,7 @@
   "Recognize catalog utilities resolved by the executor at Execute."
   (or (role-change-statement-p ast)
       (member (getf ast :type)
-              '(:create-function :alter-function :drop-function :comment-function :language-acl :create-table :drop-table :alter-table
+              '(:create-function :alter-function :drop-function :comment-function :language-acl :table-acl :create-table :drop-table :alter-table
                 :create-view :drop-view :create-index :drop-index))))
 
 (defun validate-declare-cursor-options (ast)

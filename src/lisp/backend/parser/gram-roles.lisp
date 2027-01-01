@@ -2,14 +2,16 @@
 
 (in-package #:pg)
 
-(defun language-acl-clause-p (p)
-  "Recognize the LANGUAGE object clause before the grantee list."
+(defun object-acl-clause-p (p)
+  "Distinguish object privileges from role names before TO or FROM."
   (loop for offset from 0
         for token = (pcur p offset)
         while (and token (or (eq (token-kind token) :ident)
                              (and (eq (token-kind token) :punct) (eql (token-value token) #\,))))
         when (parser-keyword-at-p p "on" offset)
-          return (parser-keyword-at-p p "language" (1+ offset))
+          return (or (parser-keyword-at-p p "language" (1+ offset))
+                     (parser-keyword-at-p p "table" (1+ offset))
+                     (and (plusp offset) (parser-keyword-at-p p "maintain" (1- offset))))
         when (or (parser-keyword-at-p p "to" offset) (parser-keyword-at-p p "from" offset))
           return nil))
 
@@ -19,18 +21,24 @@
         ((match-kw p "session_user") :session-role)
         (t (pident p))))
 
-(defun parse-language-acl-change (p revoke-p)
-  "Parse a language privilege list and preserve the PUBLIC grantee marker."
+(defun parse-object-acl-change (p revoke-p)
+  "Parse USAGE on a language or MAINTAIN on a table, preserving PUBLIC."
   (let* ((grant-option-p (when (and revoke-p (match-kw p "grant"))
                            (expect-kw p "option")
                            (expect-kw p "for")
                            t))
          (privileges (if (match-kw p "all")
-                         (progn (match-kw p "privileges") '("usage"))
+                         (progn (match-kw p "privileges") :all)
                          (loop collect (pident p) while (match-punct p #\,)))))
     (expect-kw p "on")
-    (expect-kw p "language")
-    (let ((languages (loop collect (pident p) while (match-punct p #\,))))
+    (let* ((language-p (match-kw p "language"))
+           (objects (if language-p
+                        (loop collect (pident p) while (match-punct p #\,))
+                        (progn (match-kw p "table")
+                               (loop collect (parse-public-ddl-relation p) while (match-punct p #\,))))))
+      (unless language-p
+        (unless (and (consp privileges) (every (lambda (name) (string= name "maintain")) privileges))
+          (ereport "0A000" "only MAINTAIN is supported for tables")))
       (expect-kw p (if revoke-p "from" "to"))
       (let ((grantees (loop collect (if (match-kw p "public") :public (parse-sql-role-specifier p))
                             while (match-punct p #\,))))
@@ -42,9 +50,10 @@
                           (expect-kw p "by")
                           (parse-sql-role-specifier p)))
                (cascade-p (when revoke-p (parse-cascade-or-restrict p))))
-          (list :type :language-acl :revoke-p revoke-p :grant-option-p grant-option-p
+          (list :type (if language-p :language-acl :table-acl) :revoke-p revoke-p :grant-option-p grant-option-p
                 :grantor grantor :cascade-p cascade-p
-                :privileges privileges :languages languages :grantees grantees))))))
+                :privileges (if (eq privileges :all) '("usage") privileges)
+                (if language-p :languages :tables) objects :grantees grantees))))))
 
 (defun parse-rewind-function-grant (p)
   (expect-kw p "execute")

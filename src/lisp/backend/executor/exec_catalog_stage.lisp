@@ -31,7 +31,8 @@
                                      :drop-not-null :alter-column-type :set-autovacuum-options
                                      :reset-autovacuum-options))
                       (and include-defaults-p (member kind '(:set-default :drop-default)))))))
-         (or (supported-action-p ast)
+         (or (eq (getf ast :action) :owner)
+             (supported-action-p ast)
              (some #'supported-action-p (getf ast :actions))
              (foreign-key-rename-ddl-p ast)
              (and (null (getf ast :actions))
@@ -66,7 +67,7 @@
       (foreign-key-add-ddl-p ast)
       (foreign-key-validation-ddl-p ast)
       (and (member (getf ast :type) '(:create-table :drop-table :create-view :drop-view :create-index :drop-index
-                                      :create-function :alter-function :drop-function :comment-function :language-acl))
+                                      :create-function :alter-function :drop-function :comment-function :language-acl :table-acl))
            (not (getf ast :concurrently)))))
 
 (defun partition-constraint-ddl-p (ast)
@@ -97,7 +98,7 @@ The executor rechecks the affected objects under their relation gates."
   (cond ((partition-catalog-ddl-p ast) :partition)
         ((and (stageable-catalog-ddl-p ast nil)
               (or (member (getf ast :type) '(:create-view :drop-view :create-function :alter-function :drop-function
-                                             :comment-function :language-acl))
+                                             :comment-function :language-acl :table-acl))
                   (and (member (getf ast :type) '(:drop-table :drop-index :drop-sequence)) (getf ast :cascade))
                   (staged-table-alteration-p ast nil)
                   (foreign-key-create-ddl-p ast)

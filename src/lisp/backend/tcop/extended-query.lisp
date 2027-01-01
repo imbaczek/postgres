@@ -20,6 +20,24 @@
   (clear-statement-timeout)
   t)
 
+(defun extended-execute-vacuum (stream state ast)
+  "Finish a standalone utility immediately, preserving the surrounding Sync."
+  (when (and (extended-query-state-implicit-p state)
+             (not (extended-query-state-executed-in-cycle-p state))
+             (not (backend-explicit *backend*)))
+    ;; Parse and Bind can establish a planning horizon. With no prior Execute
+    ;; this is not an implicit pipeline transaction for utility admission.
+    (commit-transaction)
+    (setf (extended-query-state-implicit-p state) nil))
+  (let ((*deferred-command-completes* nil))
+    (let ((*defer-command-complete-p* t))
+      (exec-vacuum stream ast))
+    (extended-clear-portals-for-backend *backend*)
+    (dolist (response (nreverse *deferred-command-completes*))
+      (apply #'send-command-complete response)))
+  (clear-statement-timeout)
+  t)
+
 (defun publish-extended-portal-activity (portal)
   (let* ((statement (extended-portal-statement portal))
          (queryid
@@ -113,9 +131,11 @@
         (check-rewind-sql-statements (list (extended-statement-ast (extended-portal-statement portal)))))
       (let ((ast (extended-statement-ast (extended-portal-statement portal))))
         (recovery-check-statement ast)
-        (when (concurrent-index-ddl-p ast)
+        (when (or (concurrent-index-ddl-p ast) (eq (getf ast :type) :vacuum))
           (return-from extended-apply-execute
-            (extended-execute-concurrent-index stream state ast))))
+            (if (eq (getf ast :type) :vacuum)
+                (extended-execute-vacuum stream state ast)
+                (extended-execute-concurrent-index stream state ast)))))
       (when (eq (backend-state *backend*) :idle)
         (begin-query-transaction)
         (setf (extended-query-state-implicit-p state) t))
@@ -149,7 +169,7 @@
                          (*statement-command-start-advance-p* nil))
                     (if (or (extended-catalog-ddl-p ast)
                             (member (getf ast :type) '(:do :copy-from :declare-cursor
-                                                       :move-cursor :deallocate :set :reset)))
+                                                       :move-cursor :deallocate :set :reset :analyze)))
                         (with-prepared-statement-bindings
                             (statement
                              :values (extended-portal-values portal)

@@ -5,11 +5,11 @@
 (defun parse-statement (p &optional return-query-p)
   (cond
     ((match-kw p "grant")
-     (cond ((language-acl-clause-p p) (parse-language-acl-change p nil))
+     (cond ((object-acl-clause-p p) (parse-object-acl-change p nil))
            ((kw-p p "execute") (parse-rewind-function-grant p))
            (t (parse-role-membership-change p nil))))
     ((match-kw p "revoke")
-     (if (language-acl-clause-p p) (parse-language-acl-change p t)
+     (if (object-acl-clause-p p) (parse-object-acl-change p t)
          (parse-role-membership-change p t)))
     ((match-kw p "comment") (parse-comment-on-routine p))
     ((match-kw p "explain") (parse-explain p return-query-p))

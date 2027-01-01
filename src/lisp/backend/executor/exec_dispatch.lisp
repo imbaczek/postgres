@@ -13,12 +13,12 @@
              (member (getf ast :type)
                      '(:insert :update :delete :merge :copy-from :truncate :create-table :drop-table
                        :create-view :drop-view :create-index :drop-index :alter-index :alter-table
-                       :create-function :alter-function :drop-function :comment-function :language-acl
+                       :create-function :alter-function :drop-function :comment-function :language-acl :table-acl
                        :create-sequence :alter-sequence :drop-sequence
                        :apply-sequence-state :analyze)))
     (cond ((and (eq (getf ast :type) :drop-function) (getf ast :routine-p))
            (ereport "25006" "cannot execute DROP ROUTINE in a read-only transaction"))
-          ((eq (getf ast :type) :language-acl)
+          ((member (getf ast :type) '(:language-acl :table-acl))
            (ereport "25006" "cannot execute ~a in a read-only transaction"
                     (if (getf ast :revoke-p) "REVOKE" "GRANT")))
           (t (ereport "25006" "cannot execute write statement in a read-only transaction"))))
@@ -86,7 +86,7 @@ without a change; each actual publication captures its own schema precondition."
           ;; ANALYZE only reads the heap. It may queue behind the index build
           ;; whose validation is waiting for older index-using snapshots.
           (or (member (getf ast :type) '(:analyze :create-index :drop-index :alter-index
-                                         :drop-table :alter-table))
+                                         :drop-table :alter-table :table-acl))
               (and (eq :truncate (getf ast :type))
                    (eq :read-committed (backend-isolation-level *backend*))))))
     (check-statement-transaction-admission ast stage-mode)
@@ -126,6 +126,7 @@ without a change; each actual publication captures its own schema precondition."
                      (:drop-function (exec-stage-drop-function stream ast))
                      (:comment-function (exec-stage-comment-function stream ast))
                      (:language-acl (exec-stage-language-acl stream ast))
+                     (:table-acl (exec-stage-table-privileges stream ast))
                      (:create-sequence (exec-create-sequence stream ast))
                      (:alter-sequence (exec-alter-sequence stream ast))
                      (:apply-sequence-state
@@ -147,6 +148,7 @@ without a change; each actual publication captures its own schema precondition."
                                        (exec-alter-index stream ast)))
                      (:alter-table
                       (cond ((eq stage-mode :partition) (exec-partition-alter stream ast))
+                            ((eq (getf ast :action) :owner) (exec-stage-table-privileges stream ast))
                             ((foreign-key-add-ddl-p ast) (exec-stage-add-foreign-key stream ast))
                             ((and stage-mode (eq :validate-constraint (getf ast :action)))
                              (exec-stage-validate-foreign-key stream ast))

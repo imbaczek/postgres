@@ -59,6 +59,25 @@ OID because pg-lisp provides it directly without installing an extension.")
     (values (if role (pg-role-oid role) identity)
             (and role (pg-role-superuser-p role)))))
 
+(defparameter +sql-table-privileges+ (sql-acl-rights-mask (third (assoc #\r +sql-default-acl-rights+))))
+(defun table-privilege-p (table roles privileges &optional (grant-options 0))
+  "Test for any requested right or grant option using one inheritance closure.
+Only the implicit ACL grants all ordinary rights to the owner. Its grant
+options remain implicit even if it has given up a regular privilege."
+  (let ((owner-p (find (pg-class-owner table) roles))
+        (acl (pg-class-acl table)))
+    (or (and owner-p (plusp grant-options))
+        (and (find +pg-maintain-role-oid+ roles) (logtest privileges +sql-maintain-privilege+))
+        (and (find +pg-read-all-data-role-oid+ roles) (logtest privileges (sql-acl-rights-mask "r")))
+        (and (find +pg-write-all-data-role-oid+ roles) (logtest privileges (sql-acl-rights-mask "awd")))
+        (if acl
+            (loop for item across (sql-array-elements acl)
+                  for grantee = (sql-aclitem-grantee item)
+                    thereis (and (or (zerop grantee) (find grantee roles))
+                                 (or (logtest privileges (sql-aclitem-privileges item))
+                                     (logtest grant-options (sql-aclitem-grant-options item)))))
+            (and owner-p (plusp privileges))))))
+
 (defun sql-language-privilege-p (oid role usage-p grant-option-p)
   "Check requested rights against one ACL and the viewer's inherited roles."
   (let ((right (sql-acl-rights-mask "U"))

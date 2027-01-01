@@ -49,8 +49,7 @@
 (defun validate-restored-relation-acl (table roles)
   "Check role references and the masks permitted for a table. An explicit
 empty ACL is legal. An individual item must grant at least one privilege."
-  (let ((rights (sql-acl-rights-mask (third (assoc #\r +sql-default-acl-rights+))))
-        (seen (make-hash-table :test #'equal)))
+  (let ((seen (make-hash-table :test #'equal)))
     (loop for item across (sql-array-elements (pg-class-acl table))
           for grantee = (sql-aclitem-grantee item)
           for grantor = (sql-aclitem-grantor item)
@@ -60,7 +59,7 @@ empty ACL is legal. An individual item must grant at least one privilege."
           do (unless (and (gethash grantor roles)
                           (or (eql grantee 0) (gethash grantee roles))
                           (typep privileges '(integer 1 *))
-                          (= privileges (logand privileges rights))
+                          (= privileges (logand privileges +sql-table-privileges+))
                           (typep options '(integer 0 *))
                           (= options (logand options privileges))
                           (or (zerop options) (not (zerop grantee)))
