@@ -191,23 +191,28 @@ restores the original predicate. Never resume the old target in that case."
     (unless expected
       (setf (logical-subscription-options-publication-members options) members))))
 
+(defun logical-standard-monitor-query (options)
+  (format nil "SELECT p.oid,r.prrelid,r.oid,c.relname ~
+               FROM pg_catalog.pg_publication p ~
+               JOIN pg_catalog.pg_publication_rel r ON r.prpubid=p.oid ~
+               JOIN pg_catalog.pg_class c ON c.oid=r.prrelid ~
+               JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace ~
+               WHERE p.pubname=~a AND p.pubinsert AND p.pubupdate AND p.pubdelete ~
+               AND p.pubtruncate AND NOT p.puballtables AND NOT p.pubviaroot ~
+               AND n.nspname='public' AND NOT r.prexcept ORDER BY r.prrelid"
+          (logical-sql-literal (logical-subscription-options-publication options))))
+
 (defun logical-standard-check-live-publication (runtime)
   "Check a fresh publisher catalog snapshot before advancing target progress.
 pgoutput has no notification for publication edits, including ones which hide
-all the affected rows. Reuse the slot validation connection outside COPY BOTH."
+all the affected rows. After slot validation this connection exclusively runs
+one SELECT. Rebind the plan, taking a fresh snapshot with every Execute."
   (let* ((options (logical-subscription-runtime-options runtime))
          (source (logical-subscription-runtime-publication-monitor runtime))
-         (rows (pg-client-query
-                source
-                (format nil "SELECT p.oid,r.prrelid,r.oid,c.relname ~
-                             FROM pg_catalog.pg_publication p ~
-                             JOIN pg_catalog.pg_publication_rel r ON r.prpubid=p.oid ~
-                             JOIN pg_catalog.pg_class c ON c.oid=r.prrelid ~
-                             JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace ~
-                             WHERE p.pubname=~a AND p.pubinsert AND p.pubupdate AND p.pubdelete ~
-                             AND p.pubtruncate AND NOT p.puballtables AND NOT p.pubviaroot ~
-                             AND n.nspname='public' AND NOT r.prexcept ORDER BY r.prrelid"
-                        (logical-sql-literal (logical-subscription-options-publication options))))))
+         (sql (if (logical-subscription-runtime-publication-check-time runtime)
+                  :rebind-unnamed-select
+                  (logical-standard-monitor-query options)))
+         (rows (pg-client-query source (make-pg-client-select-query sql nil))))
     (logical-standard-check-members options (loop for row in rows collect (coerce row 'list)))))
 
 (defun logical-standard-validate-publication (source options)

@@ -107,8 +107,11 @@ description even if the table has no rows."
       (dolist (format formats) (put16 format)))))
 
 (defun pg-client-send-bound-query (client query)
-  "Send Parse/Bind/Execute/Sync, preflighting every parameter before Parse."
-  (let* ((params (pg-client-bound-query-parameters query))
+  "Preflight every parameter before Parse, Bind, optional Describe, Execute and Sync.
+A dedicated connection may rebind its last unnamed, parameterless SELECT with
+no intervening commands. Sync drops the portal but preserves the statement."
+  (let* ((sql (pg-client-bound-query-sql query))
+         (params (pg-client-bound-query-parameters query))
          (count (length params))
          (result-formats (pg-client-bound-query-result-formats query))
          (describe-p (pg-client-bound-query-describe-p query)))
@@ -117,7 +120,11 @@ description even if the table has no rows."
                  (every (lambda (format) (member format '(0 1))) result-formats))
       (error "invalid result formats"))
     (multiple-value-bind (parse writers binary-p)
-        (pg-client-parse-payload (pg-client-bound-query-sql query) params count)
+        (if (eq sql :rebind-unnamed-select)
+            (progn
+              (unless (and describe-p (zerop count)) (error "invalid SELECT rebind"))
+              (values nil #() nil))
+            (pg-client-parse-payload sql params count))
       (let* ((formats (copy-list result-formats))
              (bind-length (pg-client-bind-overhead count binary-p (length formats)))
              (checks (make-array (* 2 count) :element-type '(unsigned-byte 32))))
@@ -127,7 +134,7 @@ description even if the table has no rows."
                    (setf (aref checks i) size (aref checks (1+ i)) checksum)))
         (when (> bind-length +max-query-message-size+) (error "Bind frame exceeds size limit"))
         (with-pg-client-io (stream client)
-          (write-message stream #\P parse :flush nil)
+          (when parse (write-message stream #\P parse :flush nil))
           (pg-client-write-bind stream writers formats binary-p bind-length checks)
           (when describe-p
             (write-message stream #\D #(80 0) :flush nil))

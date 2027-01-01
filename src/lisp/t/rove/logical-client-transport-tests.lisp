@@ -824,6 +824,28 @@
               (symbol-function 'pg-client-bound-field-write) original-size)
         (when (probe-file path) (delete-file path)))))
 
+(rove:deftest repeat-select-keeps-bind-describe-execute-and-sync
+    (flet ((encoded (sql)
+             (uiop:with-temporary-file (:stream out :direction :io :element-type '(unsigned-byte 8))
+               (pg-client-send-bound-query (make-pg-client :stream out) (make-pg-client-select-query sql nil))
+               (let ((bytes (make-array (file-position out) :element-type '(unsigned-byte 8))))
+                 (file-position out 0)
+                 (read-sequence bytes out)
+                 bytes))))
+      (dolist (query (list (make-pg-client-bound-query :sql :rebind-unnamed-select)
+                           (make-pg-client-bound-query :sql :rebind-unnamed-select
+                                                       :parameters '((23)) :describe-p t)))
+        (rove:ok (handler-case (progn (pg-client-send-bound-query nil query) nil)
+                   (simple-error (e) (search "invalid SELECT rebind" (princ-to-string e))))))
+      (let ((first (encoded "SELECT 42"))
+            (repeat (encoded :rebind-unnamed-select)))
+        (rove:ok (= (aref first 0) (char-code #\P)))
+        (rove:ok (equalp repeat (subseq first (1+ (bytes-to-u32 first 1)))))
+        (rove:ok (equalp repeat #(66 0 0 0 12 0 0 0 0 0 0 0 0
+                                  68 0 0 0 6 80 0
+                                  69 0 0 0 9 0 0 0 0 0
+                                  83 0 0 0 4))))))
+
 (rove:deftest bind-writers-cannot-change-in-flight-descriptors
     (flet ((encode (mutate)
              (uiop:with-temporary-file (:stream out :direction :io :element-type '(unsigned-byte 8))
