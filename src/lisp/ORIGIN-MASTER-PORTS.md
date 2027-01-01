@@ -90,6 +90,10 @@ allocated to 0.18 ms and near-zero allocation. Paired 256-leaf ANALYZE
 medians fell from 1.545 to 0.955 ms of native server CPU; a 32-leaf holdout
 fell from 0.349 to 0.318 ms. Permissions still refresh after every lock wait.
 
+A paired bootstrap-role holdout also improved: 32-leaf ANALYZE median server
+CPU fell from 0.381 to 0.346 ms, and 256-leaf CPU from 1.980 to 1.896 ms.
+Neither run showed measurable peak RSS growth after its first iteration.
+
 The fetched C build returns a different result for an existing volatile
 `nextval()` grouped-expression fixture: three rows containing 4 and a final
 sequence value of 4, versus 1, 2, 3 and a final value of 3 in the checkout C

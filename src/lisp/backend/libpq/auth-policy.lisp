@@ -341,7 +341,7 @@ Other file overloads have separate grants and are unnecessary for admission."
                           (and (null replication)
                                (or (pg-role-function-grants role)
                                    (role-can-delegate-language-p role database)
-                                   (backend-maintenance-only-p *backend*))))))
+                                   (and *backend* (backend-maintenance-only-p *backend*)))))))
         (ereport-fatal "42501" "role has no supported SQL or physical replication access")))))
 
 (defun restricted-sql-session-p (&optional (backend *backend*))
