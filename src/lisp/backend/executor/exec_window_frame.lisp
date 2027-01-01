@@ -53,7 +53,7 @@ values. COUNT is the non-NULL frame count, reset on disjoint frames."
                              (adjust-window-integer-sum (aref totals slot) value transition direction))))))))
 
 (defun make-invertible-window-range-aggregator (store aggregates input-readers capacity)
-  "Maintain counts, integer sums, averages and extrema with one forward reader per boundary.
+  "Maintain counts, sums, averages, Boolean results and extrema with one reader per boundary.
 The caller consumes the borrowed result vector before advancing either reader."
   (multiple-value-bind (entering enter-position)
       (make-window-partition-reader store :bookmark-p t)
@@ -66,10 +66,11 @@ The caller consumes the borrowed result vector before advancing either reader."
                                                    (make-moving-window-extremum
                                                     (getf item :kind) capacity))
                                                   (:sum (getf item :type))
+                                                  ((:bool-and :bool-or :every) :int8)
                                                   (:avg (if (eq (expr-type (getf item :input)) :int8)
                                                             :numeric :int8))))
                                aggregates))
-             (averages (map 'simple-vector (lambda (item) (eq (getf item :kind) :avg)) aggregates))
+             (kinds (map 'simple-vector (lambda (item) (getf item :kind)) aggregates))
              (counts (make-array (length aggregates) :initial-element 0))
              (totals (make-array (length aggregates) :initial-element 0))
              (results (make-array (length aggregates)))
@@ -90,13 +91,16 @@ The caller consumes the borrowed result vector before advancing either reader."
              (when (> tail next)
                (adjust-integer-window-frame entering (- tail next) input-readers transitions counts totals 1)
                (setf next tail))
-             (loop for average-p across averages for slot from 0
+             (loop for kind across kinds for slot from 0
                    for count across counts for total across totals for transition across transitions
                    do (setf (aref results slot)
                             (cond ((not transition) count)
                                   ((zerop count) +null+)
-                                  (average-p (sql-numeric-division total count))
-                                  (t total))))
+                                  (t (case kind
+                                       (:avg (sql-numeric-division total count))
+                                       (:bool-or (plusp total))
+                                       ((:bool-and :every) (= count total))
+                                       (otherwise total))))))
              results))
          entering leaving)))))
 
