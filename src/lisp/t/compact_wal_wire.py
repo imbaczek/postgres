@@ -5,7 +5,7 @@ import struct
 import time
 
 
-def verify_compact_wal_slot(port, start, expected, *, acknowledge_with=None):
+def verify_compact_wal_slot(port, start, expected, *, acknowledge_with=None, before_last=None):
     from interop.parking_wire import RawConnection, WireError
 
     sql = (f"START_REPLICATION SLOT compact_wal_slot LOGICAL {start} "
@@ -20,7 +20,9 @@ def verify_compact_wal_slot(port, start, expected, *, acknowledge_with=None):
         assert kind == b"W", (kind, payload)
         changes = []
         completed = 0
+        deadline = time.monotonic() + 30
         while completed < len(expected):
+            assert time.monotonic() < deadline, ("missing commit", completed, len(expected))
             kind, body = connection.receive()
             if kind == b"E":
                 raise WireError(connection.error_fields(body))
@@ -47,11 +49,13 @@ def verify_compact_wal_slot(port, start, expected, *, acknowledge_with=None):
                     query = (f"SELECT confirmed_flush_lsn = '{confirmed}'::pg_lsn "
                              "FROM pg_replication_slots "
                              "WHERE slot_name='compact_wal_slot'")
-                    deadline = time.monotonic() + 10
+                    ack_deadline = time.monotonic() + 10
                     while acknowledge_with.query(query) != [["t"]]:
-                        assert time.monotonic() < deadline, confirmed
+                        assert time.monotonic() < ack_deadline, confirmed
                         time.sleep(0.05)
                 changes = []
+                if before_last is not None and completed == len(expected) - 1:
+                    before_last()
             else:
                 assert action in (b"B", b"R"), payload[:24]
         if acknowledge_with is not None:

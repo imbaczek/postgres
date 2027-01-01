@@ -58,7 +58,9 @@ class OwnedLisp:
                    "--control-socket", str(self.control_socket)]
                   + [argument for name, value in self.parameters
                      for argument in ("-c", f"{name}={value}")],
-                cwd=LISP, stdout=log, stderr=subprocess.STDOUT)
+                # Backup and slot-copy checks require private child directories
+                # even if the invoking test shell uses umask 022.
+                cwd=LISP, stdout=log, stderr=subprocess.STDOUT, umask=0o077)
         deadline = time.monotonic() + 45
         while time.monotonic() < deadline:
             if self.process.poll() is not None:
