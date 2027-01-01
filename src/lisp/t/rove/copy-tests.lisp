@@ -63,6 +63,51 @@
       (rove:ok (signals-sqlstate-p "22P02" (funcall reader (string->bytes "bad") 0 3)))
       (rove:ok (null (decode-copy-text-row (string->bytes "") 0 0 0)))))
 
+(cl-spec:defproperty copy-header-skip-count
+    ((count (range integer 0 65535)) (quoted (member nil t)))
+  (:about parse-copy)
+  (:trials (:normal 48))
+  (let* ((value (format nil (if quoted "'~d'" "~d") count))
+         (sql (format nil "COPY x FROM STDIN (FORMAT csv, HEADER ~a)" value))
+         (options (getf (first (parse-statements sql)) :options)))
+    (and (eq (getf options :format) :csv)
+         (= (getf options :header) count))))
+
+(cl-spec:defproperty copy-delimited-values-survive-roundtrip
+    ((kind (range integer 0 3)) (n (range integer -32768 32767))
+                                (width (range integer 0 129)) (offset (range integer 0 17)))
+  (:about make-copy-input-reader)
+  (:trials (:normal 320))
+  (let* ((settings (svref #("FORMAT csv" "FORMAT csv, NULL 'N', ESCAPE '!'"
+                            "FORMAT csv, QUOTE '!', DELIMITER '|', NULL '猫'"
+                            "FORMAT text, DELIMITER '|', NULL '\\Z'") kind))
+         (sql (format nil "COPY t FROM STDIN WITH (~a)" settings))
+         (options (getf (first (parse-statements sql)) :options))
+         (format (prepare-copy-format options '("k" "v")))
+         (columns (copy-test-columns :int4 132))
+         (read-row (make-copy-input-reader columns '(1 2) format))
+         (targets '((:type :int4) (:type :varchar)))
+         (output (make-payload))
+         (chars (format nil "N,|a🙂!\\\"猫~c~c~c~cé" #\Return #\Newline #\Tab #\Backspace))
+         (text (coerce (loop for i below width collect (char chars (mod (+ offset i) (length chars))))
+                       'string)))
+    (loop for value in (list text "" +null+ "\\." "\\N" "N" "猫")
+          for row = (vector n value)
+          do (copy-delimited-row row targets output format)
+          always (let* ((end (+ offset (1- (length output))))
+                        (bytes (make-array (+ end 5) :element-type '(unsigned-byte 8)
+                                                     :initial-element 255)))
+                   (replace bytes output :start1 offset)
+                   (let ((decoded (funcall read-row bytes offset end)))
+                     (fill bytes 0)
+                     (and (= 10 (aref output (1- (length output))))
+                          (= n (svref decoded 0))
+                          (equal value (svref decoded 1))))))))
+
+(rove:deftest copy-client-options-roundtrip
+    (unit-check-property 'copy-header-skip-count :seed 3608)
+  (unit-check-property 'copy-delimited-values-survive-roundtrip :seed 3609))
+
 (defun copy-test-messages (&rest messages)
   "Interpret a string as CopyData. A character or a pair specifies an
 explicit frontend message, so EOF and CopyDone remain distinct."

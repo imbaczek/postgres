@@ -103,6 +103,36 @@ when the utility completes, while preserving the surrounding Sync."
                                        (extended-statement-ast statement))))
     (not *call-suspend-result-p*)))
 
+(defun execute-extended-nonrow (stream portal)
+  "Execute a portal without a result descriptor exactly once. COPY opens
+its own stream and analyzes its query without external parameters."
+  (when (extended-portal-executed-p portal)
+    (ereport "55000" "portal already executed"))
+  (let* ((statement (extended-portal-statement portal))
+         (ast (extended-statement-ast statement))
+         (type (getf ast :type))
+         (*statement-command-start-advance-p* nil))
+    (cond
+      ((member type '(:copy-from :copy-to))
+       (execute-statement stream ast))
+      ((or (extended-catalog-ddl-p ast)
+           (member type '(:do :declare-cursor :move-cursor :deallocate :set :reset :analyze)))
+       (with-prepared-statement-bindings
+           (statement :values (extended-portal-values portal)
+                      :routine-bindings-form (when (eq type :declare-cursor)
+                                               (extended-statement-routine-bindings statement)))
+         (execute-statement stream ast :require-staged-ddl-p (extended-catalog-ddl-p ast))
+         (when *prepared-routine-bindings* (publish-extended-prepared-analysis statement))))
+      (t
+       (let ((execution (extended-dml-execution-for portal)))
+         (unless execution (ereport "55000" "portal has no initialized DML execution"))
+         (call-with-query-execution-owner
+          (extended-dml-execution-owner execution)
+          (lambda ()
+            (let ((*dml-bound-preparation* (cons ast (extended-dml-execution-prepared execution))))
+              (call-with-extended-dml-observation execution (lambda () (execute-statement stream ast))))))))))
+  t)
+
 (defun extended-apply-execute (stream state operation)
   (destructuring-bind (kind name limit) operation
     (declare (ignore kind))
@@ -150,36 +180,7 @@ when the utility completes, while preserving the surrounding Sync."
                     (execute-extended-call stream portal name limit)))
                  ((extended-portal-returns-rows-p portal)
                   (extended-execute-dml-portal stream portal limit))
-                 (t
-                  (when (extended-portal-executed-p portal)
-                    (ereport "55000" "portal already executed"))
-                  (let* ((statement (extended-portal-statement portal))
-                         (ast (extended-statement-ast statement))
-                         (*statement-command-start-advance-p* nil))
-                    (if (or (extended-catalog-ddl-p ast)
-                            (member (getf ast :type) '(:do :copy-from :declare-cursor
-                                                       :move-cursor :deallocate :set :reset :analyze)))
-                        (with-prepared-statement-bindings
-                            (statement
-                             :values (extended-portal-values portal)
-                             :routine-bindings-form
-                             (when (eq (getf ast :type) :declare-cursor)
-                               (extended-statement-routine-bindings statement)))
-                          (prog1 (execute-statement stream ast
-                                                    :require-staged-ddl-p (extended-catalog-ddl-p ast))
-                            (when *prepared-routine-bindings*
-                              (publish-extended-prepared-analysis statement))))
-                        (let ((execution (extended-dml-execution-for portal)))
-                          (unless execution
-                            (ereport "55000" "portal has no initialized DML execution"))
-                          (call-with-query-execution-owner
-                           (extended-dml-execution-owner execution)
-                           (lambda ()
-                             (let ((*dml-bound-preparation*
-                                     (cons ast (extended-dml-execution-prepared execution))))
-                               (call-with-extended-dml-observation
-                                execution (lambda () (execute-statement stream ast)))))))))
-                  t))))
+                 (t (execute-extended-nonrow stream portal)))))
         (setf (extended-portal-executed-p portal) t
               (extended-query-state-executed-in-cycle-p state) t)
         (when completed

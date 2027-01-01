@@ -19,7 +19,8 @@
                             while (consp tail) do (visit (car tail))))))))
       ;; Inline routine bodies use the routine's declared arguments, not
       ;; the parameters of the protocol statement that defines the routine.
-      (unless (eq (getf ast :type) :create-function)
+      ;; COPY's query is analyzed at Execute without external parameters.
+      (unless (member (getf ast :type) '(:create-function :copy-to :copy-from))
         (visit ast)))
     (let ((types (make-array count :initial-element nil)))
       (loop for oid in oids for slot from 0
@@ -56,7 +57,7 @@
         (ereport "42601" "cannot insert multiple commands into a prepared statement"))
       (unless (or (null ast) concurrent (extended-catalog-ddl-p ast)
                   (member (getf ast :type)
-                          '(:insert :update :delete :merge :select :do :call :copy-from :declare-cursor
+                          '(:insert :update :delete :merge :select :do :call :copy-from :copy-to :declare-cursor
                             :fetch-cursor :move-cursor :deallocate :show :reset :explain :analyze))
                   (and (eq (getf ast :type) :set)
                        (not (getf ast :transaction-options-p))
@@ -79,7 +80,7 @@
              (*record-prepared-coercions-p* t)
              (signature
                (cond ((or (null ast) concurrent (extended-catalog-ddl-p ast)
-                          (eq (getf ast :type) :do))
+                          (member (getf ast :type) '(:do :copy-from :copy-to)))
                       nil)
                      ((extended-session-setting-statement-p ast)
                       (extended-result-signature (extended-statement-result-columns ast)))

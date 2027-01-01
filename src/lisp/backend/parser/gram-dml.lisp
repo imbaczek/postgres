@@ -3,7 +3,8 @@
 (in-package #:pg)
 
 (defun parse-copy (p)
-  (let* ((query (when (match-punct p #\()
+  (let* ((binary-p (match-kw p "binary"))
+         (query (when (match-punct p #\()
                   (with-parens (p :opening-consumed t) (parse-select-expression p))))
          (table (unless query (parse-relation-reference p)))
          (columns (when (and table (match-punct p #\())
@@ -15,17 +16,16 @@
           (unless (match-kw p "stdin") (ereport "0A000" "only COPY FROM STDIN is supported"))
           (unless (and (match-kw p "to") (match-kw p "stdout"))
             (ereport "0A000" "only COPY TO STDOUT is supported")))
-      (when (match-kw p "with")
-        (ereport "0A000" "COPY options are not supported"))
-      (if from-p
-          (list :type :copy-from :table table :columns columns)
-          (list :type :copy-to :columns columns :query
-                (or query
-                    (list :type :select :from table
-                          :targets (if columns
-                                       (mapcar (lambda (column) (list :expr (list :column column)))
-                                               columns)
-                                       (list (list :star t))))))))))
+      (let ((options (parse-copy-options p binary-p)))
+        (if from-p
+            (list :type :copy-from :table table :columns columns :options options)
+            (list :type :copy-to :columns columns :options options :table table :query
+                  (or query
+                      (list :type :select :from table
+                            :targets (if columns
+                                         (mapcar (lambda (column) (list :expr (list :column column)))
+                                                 columns)
+                                         (list (list :star t)))))))))))
 
 (defun parse-dml-target-column (p &key fields-p plain-name-p)
   "Read a column and the subscripts on its assignment target."

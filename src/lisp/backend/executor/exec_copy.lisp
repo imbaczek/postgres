@@ -2,173 +2,6 @@
 
 (in-package #:pg)
 
-(defun copy-field-string (bytes start end)
-  "Decode an owned string directly from a COPY frame or an escape buffer."
-  (declare (type (simple-array (unsigned-byte 8) (*)) bytes)
-           (type fixnum start end))
-  (when (position 0 bytes :start start :end end)
-    (ereport "22021" "null byte in COPY field"))
-  (handler-case (bytes->string bytes :start start :end end :compact-ascii-p t)
-    (sb-int:character-decoding-error ()
-      (ereport "22021" "invalid UTF-8 in COPY field"))))
-
-(defun decode-copy-text-field (bytes start end escapes-p)
-  "Only fields containing a backslash require an unescape buffer."
-  (unless escapes-p (return-from decode-copy-text-field (copy-field-string bytes start end)))
-  (when (and (= (- end start) 2) (= (aref bytes start) 92) (= (aref bytes (1+ start)) 78))
-    (return-from decode-copy-text-field +null+))
-  (let ((output (make-array (- end start) :element-type '(unsigned-byte 8) :fill-pointer 0)))
-    (labels ((digit (byte radix)
-               (digit-char-p (code-char byte) radix))
-             (numeric-escape (offset radix limit)
-               (loop with number = 0
-                     repeat limit
-                     for value = (and (< offset end) (digit (aref bytes offset) radix))
-                     while value
-                     do (setf number (+ (* number radix) value))
-                        (incf offset)
-                     finally (return (values (logand number 255) offset)))))
-      (loop with offset = start
-            for byte = (and (< offset end) (aref bytes offset))
-            while byte
-            do (incf offset)
-               (when (and (= byte 92) (< offset end))
-                 (setf byte (aref bytes offset))
-                 (cond ((digit byte 8)
-                        (multiple-value-setq (byte offset) (numeric-escape offset 8 3)))
-                       ((and (= byte 120) (< (1+ offset) end)
-                             (digit (aref bytes (1+ offset)) 16))
-                        (multiple-value-setq (byte offset) (numeric-escape (1+ offset) 16 2)))
-                       (t
-                        (incf offset)
-                        (setf byte (case byte
-                                     (98 8) (102 12) (110 10) (114 13) (116 9) (118 11)
-                                     (otherwise byte))))))
-               (vector-push byte output)))
-    (copy-field-string (sb-ext:array-storage-vector output) 0 (length output))))
-
-(defun decode-copy-text-row (bytes start end column-count)
-  "Split unescaped tabs before decoding fields so an escaped tab stays in its field."
-  (declare (type (simple-array (unsigned-byte 8) (*)) bytes) (type fixnum start end))
-  (when (and (zerop column-count) (= start end))
-    (return-from decode-copy-text-row nil))
-  (let ((escaped-p nil) (escapes-p nil) (fields nil))
-    (if (and (>= (- end start) 64) (not (position 92 bytes :start start :end end)))
-        (loop for tab = (position 9 bytes :start start :end end)
-              while tab
-              do (push (copy-field-string bytes start tab) fields)
-                 (setf start (1+ tab)))
-        (loop for offset from start below end
-              for byte = (aref bytes offset)
-              do (cond (escaped-p (setf escaped-p nil))
-                       ((= byte 92) (setf escaped-p t escapes-p t))
-                       ((= byte 9)
-                        (push (decode-copy-text-field bytes start offset escapes-p) fields)
-                        (setf start (1+ offset) escapes-p nil)))))
-    (push (decode-copy-text-field bytes start end escapes-p) fields)
-    (when (> (length fields) column-count)
-      (ereport "22P04" "COPY expected ~d fields, got ~d" column-count (length fields)))
-    (nreverse fields)))
-
-(defun send-copy-command-complete (stream count)
-  (send-command-complete stream "COPY" count))
-
-(defun map-copy-in-text-rows (stream function)
-  "Pass the byte span of each complete text row to FUNCTION. The span
-excludes the terminator and is valid only during the call. Buffer only a
-partial row across frames, including a CR until the next byte disambiguates CRLF."
-  (let ((line (make-payload))
-        (escaped-p nil)
-        (pending-cr-p nil)
-        (line-ending nil)
-        (marker-in-line-p nil)
-        (end-marker-p nil))
-    (labels ((buffer-span (bytes start end)
-               (when (> (+ (length line) (- end start)) +max-query-message-size+)
-                 (ereport "54000" "COPY row exceeds the size limit"))
-               (loop for i from start below end do (vector-push-extend (aref bytes i) line)))
-             (consume-line (bytes start end terminator)
-               (when marker-in-line-p
-                 ;; CopyReadLineText accepts only an unescaped marker alone
-                 ;; on a terminated line. In CR mode a following LF already
-                 ;; lies beyond that terminator and is discarded with the rest.
-                 (unless (and terminator (= (+ (length line) (- end start)) 2))
-                   (ereport "22P04" "end-of-copy marker is not alone on its line"))
-                 (when (and line-ending (not (eq terminator line-ending)))
-                   (ereport "22P04" "end-of-copy marker does not match previous newline style"))
-                 (setf end-marker-p t (fill-pointer line) 0)
-                 (return-from consume-line))
-               (when terminator
-                 (when (and line-ending (not (eq terminator line-ending)))
-                   (ereport "22P04" "inconsistent line endings in COPY data"))
-                 (setf line-ending terminator))
-               (when (plusp (length line))
-                 (buffer-span bytes start end)
-                 (setf bytes (sb-ext:array-storage-vector line) start 0 end (length line)
-                       (fill-pointer line) 0))
-               (funcall function bytes start end))
-             (consume-frame (bytes)
-               (declare (type (simple-array (unsigned-byte 8) (*)) bytes))
-               ;; Use vector searches inside a frame. CopyReadLineText's
-               ;; scalar path decides errors as soon as the offending byte
-               ;; arrives. Do not fetch a later message to fill a SIMD word.
-               ;; After an escape, marker or pending CR, inspect the next byte.
-               (let ((start 0) (end (length bytes)))
-                 (flet ((next (byte pos) (or (position byte bytes :start pos) end)))
-                   (loop with lf = (next 10 0)
-                         with cr = (next 13 0)
-                         with escape = (next 92 0)
-                         for from = 0 then (1+ i)
-                         for i = (if (or pending-cr-p escaped-p marker-in-line-p) from (min lf cr escape))
-                         for byte = (when (< i end) (aref bytes i))
-                         until (or end-marker-p (= i end))
-                         do (case byte
-                              (10 (setf lf (next 10 (1+ i))))
-                              (13 (setf cr (next 13 (1+ i))))
-                              (92 (setf escape (next 92 (1+ i)))))
-                            (when pending-cr-p
-                              (setf pending-cr-p nil)
-                              (let ((lf-p (= byte 10)))
-                                (consume-line bytes start start (if lf-p :crlf :cr))
-                                (when end-marker-p (return))
-                                (when lf-p (setf start (1+ i)))))
-                            (when (>= i start)
-                              (cond (escaped-p
-                                     (setf escaped-p nil)
-                                     (when (= byte 46) (setf marker-in-line-p t)))
-                                    ((and marker-in-line-p (/= byte 13) (/= byte 10))
-                                     (ereport "22P04" "end-of-copy marker is not alone on its line"))
-                                    ((= byte 92) (setf escaped-p t))
-                                    ((= byte 13)
-                                     ;; In CR mode coerce this row before any
-                                     ;; following LF. In LF mode the CR alone
-                                     ;; is already a format error.
-                                     (if (member line-ending '(:cr :lf))
-                                         (consume-line bytes start i :cr)
-                                         (progn (buffer-span bytes start i)
-                                                (setf pending-cr-p t)))
-                                     (setf start (1+ i)))
-                                    ((= byte 10)
-                                     (consume-line bytes start i :lf)
-                                     (setf start (1+ i)))))))
-                 (unless end-marker-p (buffer-span bytes start (length bytes))))))
-      (loop
-        (check-for-interrupts)
-        (multiple-value-bind (type length payload) (read-message-frame stream)
-          (unless type (ereport-fatal "08006" "connection ended during COPY"))
-          (validate-frontend-frame type length payload)
-          (case (code-char type)
-            (#\d (consume-frame payload))
-            (#\c
-             (unless (zerop (length payload)) (malformed-protocol-message "CopyDone has a payload"))
-             (when (or pending-cr-p (plusp (length line)))
-               (consume-line payload 0 0 (when pending-cr-p :cr)))
-             (return))
-            (#\f (ereport "57014" "COPY from stdin failed"))
-            (#\X (ereport-fatal "08006" "connection terminated during COPY"))
-            ((#\H #\S) nil)
-            (otherwise (malformed-protocol-message "unexpected frontend message during COPY"))))))))
-
 (defun copy-from-target (ast)
   "Resolve the target and explicit input order without starting COPY."
   (with-write-lock
@@ -192,8 +25,10 @@ conversion. A missing field is detected only after its predecessors."
                           (ereport "22P04" "missing data for column ~s" (pg-column-name column)))
           unless (eq value +null+)
             do (setf (aref row (1- attnum))
-                     (coerce-dml-assignment-value value :text (pg-column-type column)
-                                                  (pg-column-typmod column) t)))
+                     (if (eq value :default)
+                         (coerce-dml-column-default column)
+                         (coerce-dml-assignment-value value :text (pg-column-type column)
+                                                      (pg-column-typmod column) t))))
     (loop for column across columns for attnum from 1
           unless (or (member attnum attnums) (pg-column-dropped-p column))
             do (setf (aref row (1- attnum)) (coerce-dml-column-default column)))
@@ -231,11 +66,12 @@ for extra fields before converting the supplied values."
                   (return nil))
               start (1+ limit))))))
 
-(defun make-copy-input-reader (columns attnums)
+(defun make-copy-input-reader (columns attnums &optional format)
   "Return an owned row and, for conversions that can expand, the source
 fields needed for bounded indexed buffering."
   (let ((width (length attnums))
-        (plain-p (and attnums (complete-insert-target-p attnums columns)
+        (scratch (when (and format (eq (copy-format-kind format) :csv)) (make-payload)))
+        (plain-p (and (not format) attnums (complete-insert-target-p attnums columns)
                       (every (lambda (column)
                                (member (pg-column-type column) '(:int2 :int4 :int8 :text :varchar)))
                              columns))))
@@ -243,7 +79,7 @@ fields needed for bounded indexed buffering."
       (let ((row (and plain-p (plain-copy-input-row bytes start end columns))))
         (if row
             (values row nil)
-            (let ((fields (decode-copy-text-row bytes start end width)))
+            (let ((fields (decode-copy-row bytes start end width format nil scratch)))
               (values (copy-input-row columns attnums fields) fields)))))))
 
 (defun copy-indexed-buffer-entry (row fields)
@@ -287,10 +123,16 @@ on conversion error, so feed it only completed groups of COPY rows."
     count))
 
 (defun exec-copy-from-body (stream ast)
-  "Import text rows under one command and validate references before reporting success."
+  "Import COPY rows under one command and validate references before reporting success."
   (multiple-value-bind (table columns attnums) (copy-from-target ast)
-    (let* ((prepared (prepare-dml-column-defaults
-                      (list :dml-type :insert :copy-from-p t :table table :columns columns :attnums attnums)
+    (let* ((options (getf ast :options))
+           (format (when options
+                     (prepare-copy-format options
+                                          (loop for n in attnums collect (pg-column-name (aref columns (1- n))))
+                                          :from-p t :table table)))
+           (prepared (prepare-dml-column-defaults
+                      (list :dml-type :insert :copy-from-p t :table table :columns columns :attnums attnums
+                            :copy-defaults-p (getf options :default))
                       (list :type :insert)))
            (references nil)
            (count 0))
@@ -299,9 +141,9 @@ on conversion error, so feed it only completed groups of COPY rows."
        (lambda (table node xid)
          (let ((child-probes (prepare-child-foreign-key-probes table)))
            (flet ((produce (emit &optional sized-p)
-                    (let ((read-row (make-copy-input-reader columns attnums)))
-                      (map-copy-in-text-rows
-                       stream
+                    (let ((read-row (make-copy-input-reader columns attnums format)))
+                      (map-copy-data-rows
+                       stream format
                        (lambda (bytes start end)
                          (check-for-interrupts)
                          (multiple-value-bind (row fields) (funcall read-row bytes start end)
@@ -315,12 +157,13 @@ on conversion error, so feed it only completed groups of COPY rows."
                                                    table child-probes row (list block off (backend-command-id *backend*)))
                                                   references)))))
                     (incf count)))
-             (send-copy-in-response stream (length attnums))
+             (send-copy-response stream #\G (length attnums))
              ;; A complete row with no defaults or row effects can
              ;; use the INSERT publisher. It rechecks index readiness
              ;; under the writer leases before installing any tuples.
              (multiple-value-bind (eligible indexes)
-                 (when (and (null child-probes) (null *partition-routing*)
+                 ;; Buffered fields may be converted twice. Never repeat a DEFAULT.
+                 (when (and (not (getf options :default)) (null child-probes) (null *partition-routing*)
                             (every #'inline-batch-column-p columns))
                    (inline-heap-insert-target-p prepared table xid t))
                (cond ((and eligible (null indexes))
@@ -338,13 +181,17 @@ on conversion error, so feed it only completed groups of COPY rows."
   (with-dml-plan-retry
     (call-with-maintenance-statement (lambda () (exec-copy-from-body stream ast)))))
 
-(defun copy-send-query-rows (stream plan relations targets)
+(defun copy-send-query-rows (stream plan relations targets format)
   "Batch complete CopyData frames while keeping one frame per row.
 Encode separately so an error or notice cannot expose a partial field.
 Rows larger than the batch use the ordinary COPY writer."
   (let ((buffer (make-array +select-data-row-buffer-size+ :element-type '(unsigned-byte 8)))
         (output (make-payload)) (scratch nil)
+        (bare-p (and format (copy-bare-integers-p format)))
         (count 0))
+    (when (and format (plusp (copy-format-header format)))
+      (copy-delimited-row (coerce (copy-format-names format) 'vector) targets output format t)
+      (copy-write-frame stream #\d output :flush nil))
     (with-frontend-frame-batch (stream buffer used drain)
       (flet ((receive-text (page begin end)
                ;; The page can leave the buffer pool before the row callback.
@@ -352,7 +199,9 @@ Rows larger than the batch use the ordinary COPY writer."
                (replace scratch page :start2 begin :end2 end))
              (send-row (row)
                (check-for-interrupts)
-               (copy-text-row row targets output)
+               (if format
+                   (copy-delimited-row row targets output format nil bare-p)
+                   (copy-text-row row targets output))
                (unless (backend-frontend-output-suppressed-p stream)
                  (let ((size (+ 5 (length output))))
                    (when (and (plusp used) (> (+ used size) (length buffer)))
@@ -369,8 +218,18 @@ Rows larger than the batch use the ordinary COPY writer."
         (map-query-plan-rows plan relations #'send-row :borrow-row-values-p t :wire-text-receiver #'receive-text)))
     count))
 
+(defun prepare-copy-output-format (ast targets)
+  (let ((options (getf ast :options)))
+    (when options
+      (prepare-copy-format
+       options (loop for target in targets collect (getf target :name))
+       :table (when (and (getf options :force_quote) (getf ast :table) (getf ast :columns))
+                (with-write-lock
+                  (let ((relation (lookup-sql-relation (getf ast :table))))
+                    (when (pg-class-p relation) relation))))))))
+
 (defun exec-copy-to (stream ast)
-  "Stream a SELECT plan's snapshot rows using C's default text COPY format."
+  "Stream a SELECT plan's snapshot in the requested COPY format."
   ;; COPY opens the current hierarchy using the utility statement's
   ;; original snapshot, even after it waited for a new leaf to commit.
   (with-partition-plan-retry (check)
@@ -383,11 +242,12 @@ Rows larger than the batch use the ordinary COPY writer."
                      for target in targets
                      when (member (first (getf target :expr)) '(:tableoid :whole-row))
                        do (ereport "42703" "column ~s does not exist" name))
-               (send-copy-out-response stream (length targets))
-               (let ((source (getf (getf ast :query) :from)))
+               (let ((format (prepare-copy-output-format ast targets)))
+                 (send-copy-response stream #\H (length targets))
                  (logical-test-failpoint
                   :after-copy-out-response
-                  (when (sql-relation-name-p source) (sql-relation-name-name source))))
-               (copy-send-query-rows stream plan registered targets)))
+                  (let ((source (getf (getf ast :query) :from)))
+                    (when (sql-relation-name-p source) (sql-relation-name-name source))))
+                 (copy-send-query-rows stream plan registered targets format))))
         (prog1 (call-with-admitted-select-plan plan #'copy-plan :partition-check #'check)
           (copy-write-frame stream #\c #()))))))

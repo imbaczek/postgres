@@ -120,7 +120,8 @@ those arguments therefore occur before any row execution or sequence effects."
                          (fold-column-default (pg-column-default-expression column)))))))
       (when (eq (getf ast :type) :insert)
         (let ((omitted (loop for column across columns for attnum from 1
-                             unless (member attnum (getf prepared :attnums)) collect column))
+                             when (or (getf prepared :copy-defaults-p) (not (member attnum (getf prepared :attnums))))
+                               collect column))
               (explicit
                 (if (getf prepared :indirect-input-rows)
                     (loop for row in (getf prepared :indirect-input-rows)

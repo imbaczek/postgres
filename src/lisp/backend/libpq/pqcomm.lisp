@@ -240,16 +240,26 @@ flush must follow the buffered frames with a flushing message."
   (make-array 0 :adjustable t :fill-pointer 0
                 :element-type '(unsigned-byte 8)))
 
+(declaim (inline payload-push-span))
+(declaim (inline ensure-payload-capacity))
+(defun ensure-payload-capacity (payload end)
+  "Reserve octets without publishing a field before its encoder succeeds."
+  (let ((capacity (array-dimension payload 0)))
+    (when (> end capacity)
+      (adjust-array payload (max end (* 2 capacity)))))
+  (sb-ext:array-storage-vector payload))
+(defun payload-push-span (payload bytes begin limit)
+  "Copy a frame slice directly into the payload without allocating a subsequence."
+  (let* ((start (fill-pointer payload))
+         (end (+ start (- limit begin))))
+    (ensure-payload-capacity payload end)
+    (setf (fill-pointer payload) end)
+    (replace payload bytes :start1 start :end1 end :start2 begin :end2 limit))
+  payload)
+
 (defun payload-push (payload bytes)
   "Append octets to a message payload, reserving room for the full field."
-  (let* ((start (fill-pointer payload))
-         (end (+ start (length bytes)))
-         (capacity (array-dimension payload 0)))
-    (when (> end capacity)
-      (adjust-array payload (max end (* 2 capacity))))
-    (setf (fill-pointer payload) end)
-    (replace payload bytes :start1 start :end1 end))
-  payload)
+  (payload-push-span payload bytes 0 (length bytes)))
 
 (defun payload-push-u16 (p v) (payload-push p (u16-to-bytes v)) p)
 (defun payload-push-u32 (p v) (payload-push p (u32-to-bytes v)) p)
