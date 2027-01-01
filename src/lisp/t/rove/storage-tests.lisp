@@ -4107,9 +4107,10 @@ introduce alignment padding after the two-byte prefix."
                      (declare (ignore args))
                      (values 0 1)))
              (insert-tuple-with-unique
-              table #(7) :before-check
-              (lambda (indexes expression-keys)
+              table #(7) :resolve-arbiters #'identity :before-check
+              (lambda (indexes expression-keys resolved)
                 (declare (ignore expression-keys))
+                (rove:ok (eq indexes resolved))
                 (rove:ok (equal indexes (list old-index)))
                 ;; Model a catalog publication after the write captured its locks.
                 (setf (gethash "later" (database-indexes database)) new-index

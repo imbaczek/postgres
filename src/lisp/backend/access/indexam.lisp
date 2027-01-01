@@ -178,6 +178,22 @@ been qualified for trigram extraction."
           (pg-index-pages-per-range index) (getf ast :pages-per-range))
     index))
 
+(defun restored-index-collations-p (index owner)
+  "An override must belong to a collatable B-tree key, never an INCLUDE slot."
+  (let ((overrides (pg-index-key-collations index)))
+    (or (not overrides)
+        (and (btree-index-p index)
+             (not (or (pg-index-constraint-p index) (partition-index-p index)))
+             (sb-int:proper-list-p overrides)
+             (= (length overrides) (length (index-key-specifications index)))
+             (some #'identity overrides)
+             (loop for key in (index-key-specifications index)
+                   for oid in overrides
+                   always (or (null oid)
+                              (and (integerp oid) (eq t (sql-collation-is-visible oid))
+                                   (plusp (sql-type-collation-oid (index-key-type owner key)))
+                                   (not (eql oid (index-key-collation-oid owner key))))))))))
+
 (defun restored-index-layout-p (index owner)
   "Check the catalog half of each format identity before a scan is
 admitted. The page decoder checks the independent on-disk tags."
@@ -187,6 +203,7 @@ admitted. The page decoder checks the independent on-disk tags."
         (format (pg-index-leaf-format index))
         (include (pg-index-include-columns index)))
     (and (catalog-index-owner-compatible-p index owner)
+         (restored-index-collations-p index owner)
          (if (eq method :btree)
              (and (not pages) (not class)
                   (<= (+ (length (index-key-specifications index)) (length include)) 32)

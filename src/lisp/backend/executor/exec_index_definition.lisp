@@ -21,12 +21,9 @@ Declare before index analysis, which rejects unsupported routine-backed replay."
                ((:bool :scalar-array-const :not :is-null :is-bool :is-json :and :or
                  :case :simple-case :case-test :array :coalesce :array-length :array-subscript :array-slice
                  :unary :concat :join-relabel) nil)
-               (:in
-                (dolist (comparison (getf (cddddr node) :comparisons))
-                  (unless (eq :immutable (btree-comparison-volatility
-                                          (expr-type (first comparison))
-                                          (expr-type (second comparison))))
-                    (ereport "42P17" "operator in ~a must be immutable" context))))
+               ((:in :binop :any :all)
+                (unless (immutable-index-operator-p node)
+                  (ereport "42P17" "operator in ~a must be immutable" context)))
                (:func
                 (let* ((oid (getf (cdddr node) :routine-oid))
                        (routine (when oid (sql-stored-routine-by-oid oid))))
@@ -52,20 +49,13 @@ Declare before index analysis, which rejects unsupported routine-backed replay."
                                    (funcall walk argument)))
                       (return-from visit (values nil t))))))
                (:cast
-                (unless (immutable-sql-cast-p (expr-type (second node)) (expr-type node))
+                (unless (immutable-index-operator-p node)
                   (ereport "42P17" "cast in ~a must be immutable" context)))
                (:nullif
                 (let ((comparison-type (getf (cdddr node) :comparison-left-type)))
                   (unless (and (immutable-sql-cast-p (expr-type node) comparison-type)
                                (eq :immutable (btree-comparison-volatility
                                                comparison-type (expr-type (third node)))))
-                    (ereport "42P17" "operator in ~a must be immutable" context))))
-               ((:binop :any :all)
-                (let* ((left (expr-type (third node)))
-                       (right (expr-type (fourth node)))
-                       (right (or (sql-array-element-type right) right)))
-                  (when (and (not (eq left right))
-                             (or (eq left :timestamptz) (eq right :timestamptz)))
                     (ereport "42P17" "operator in ~a must be immutable" context))))
                (otherwise
                 ;; Argument lists in the shared walker have no expression tag.
@@ -76,10 +66,43 @@ Declare before index analysis, which rejects unsupported routine-backed replay."
     (some-local-plan-expression #'visit expression))
   expression)
 
+(defun index-element-components (element)
+  "As in ComputeIndexAttrs, the outer COLLATE on an index expression
+sets the ordering without becoming part of the stored expression."
+  (destructuring-bind (key &optional collation class)
+      (if (and (consp element) (eq (first element) :index-element))
+          (rest element)
+          (list element))
+    (let ((oid nil))
+      (loop while (and (consp key) (eq (first key) :collate))
+            do (let ((current (resolve-index-option #'resolve-sql-collation (cddr key))))
+                 (unless oid (setf oid current)))
+               (setf key (second key)))
+      (values key (or (resolve-index-option #'resolve-sql-collation collation) oid)
+              (resolve-index-option #'resolve-btree-operator-class class)))))
+
+(defun index-collation-override (table key oid)
+  "Validate a requested ordering and retain only a difference from the key."
+  (let ((inherited (index-key-collation-oid table key))
+        (type (index-key-type table key)))
+    (cond ((zerop (sql-type-collation-oid type))
+           (when oid (ereport "42804" "collations are not supported by type ~a" (sql-type-display-name type))))
+          ((and (not oid) (zerop inherited))
+           (ereport "42P22" "could not determine which collation to use for index expression"))
+          ((and oid (/= oid inherited)) oid))))
+
+(defun check-index-operator-class (type class)
+  "Native B-trees encode one default operator family per input type."
+  (unless (or (not class) (equal class (second (sql-btree-operator-class type))))
+    (if (find class +sql-btree-operator-classes+ :key #'second :test #'equal)
+        (ereport "42804" "operator class ~s does not accept data type ~a" class (sql-type-display-name type))
+        (ereport "0A000" "unsupported B-tree operator class ~s" class))))
+
 (defun analyze-index-definition (ast table)
   "Return analyzed keys, an optional Boolean predicate and sorted attribute dependencies.
 Column keys remain integers. Expression keys carry their resolved types and typmods."
   (let ((dependencies nil)
+        (collations nil)
         (*select-set-functions-allowed-p* nil)
         (*persistent-expression-context* :index-expression))
     (labels ((note-column (attnum) (pushnew attnum dependencies :test #'eql))
@@ -91,20 +114,24 @@ Column keys remain integers. Expression keys carry their resolved types and typm
                  (when (and *applying-transaction-ddl* (catalog-expression-uses-routine-p expression))
                    (ereport "0A000" "routine-backed index expressions cannot be replayed from SQL"))
                  (check-stored-routine-expression-publication expression)
-                 expression)))
-      (let ((keys (mapcar (lambda (key)
-                            (if (stringp key)
-                                (let ((column (find-column table key)))
-                                  (unless column (ereport "42703" "column ~s does not exist" key))
-                                  (let ((attnum (pg-column-attnum column)))
-                                    (note-column attnum)
-                                    attnum))
-                                (let ((expression (cook key "index expression")))
-                                  (if (eq (first expression) :col) (second expression) expression))))
-                          (or (getf ast :index-keys) (getf ast :columns))))
+                 expression))
+             (cook-key (element)
+               (multiple-value-bind (raw oid class) (index-element-components element)
+                 (let ((key (if (stringp raw)
+                                (let ((column (find-column table raw)))
+                                  (unless column (ereport "42703" "column ~s does not exist" raw))
+                                  (note-column (pg-column-attnum column))
+                                  (pg-column-attnum column))
+                                (let ((expression (cook raw "index expression")))
+                                  (if (eq (first expression) :col) (second expression) expression)))))
+                   (push (index-collation-override table key oid) collations)
+                   (check-index-operator-class (index-key-type table key) class)
+                   key))))
+      (let ((keys (mapcar #'cook-key (or (getf ast :index-keys) (getf ast :columns))))
             (predicate (when (getf ast :predicate)
                          (cook (getf ast :predicate) "index predicate" t))))
-        (values keys predicate (sort dependencies #'<))))))
+        (values keys predicate (sort dependencies #'<)
+                (when (some #'identity collations) (nreverse collations)))))))
 
 (defun index-cast-function-name (source target)
   "Identify function-backed scalar casts for index names from C's pg_cast.dat.
@@ -172,18 +199,17 @@ Binary relabels and I/O coercions contribute no function name."
 
 (defun make-analyzed-index-object (oid name table ast)
   "Create detached metadata for an analyzed partial or expression index."
-  (multiple-value-bind (keys predicate dependencies) (analyze-index-definition ast table)
+  (multiple-value-bind (keys predicate dependencies collations) (analyze-index-definition ast table)
     (check-index-key-count keys)
     (dolist (key keys)
-      (check-index-key-type (if (integerp key)
-                                (pg-column-type (aref (pg-class-columns table) (1- key)))
-                                (expr-type key))))
+      (check-index-key-type (index-key-type table key)))
     (let ((expression-keys-p (some #'consp keys))
           (include (resolve-attnums table (getf ast :include))))
       (make-index-object oid name table (unless expression-keys-p keys)
                          :unique (getf ast :unique)
                          :nulls-not-distinct (getf ast :nulls-not-distinct)
                          :expression-keys (when expression-keys-p keys)
+                         :key-collations collations
                          :include-columns include
                          :key-names (choose-index-attribute-names (append keys include) table)
                          :predicate predicate

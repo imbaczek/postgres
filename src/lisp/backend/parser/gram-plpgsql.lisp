@@ -36,7 +36,7 @@
             (multiple-value-bind (type typmod) (parse-cast-type p t)
               (let* ((collation
                        (when (match-kw p "collate")
-                         (multiple-value-bind (name schema) (parse-collation-name p)
+                         (multiple-value-bind (name schema) (parse-optionally-qualified-name p)
                            (let ((oid (resolve-sql-collation name schema)))
                              (when (zerop (sql-type-collation-oid type))
                                (ereport "42804" "collations are not supported by type ~a"

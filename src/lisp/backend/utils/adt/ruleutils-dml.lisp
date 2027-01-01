@@ -108,11 +108,15 @@
   (cond ((getf conflict :constraint)
          (format stream " ON CONSTRAINT ~a"
                  (catalog-display-identifier (getf conflict :constraint))))
-        ((getf conflict :inference-p)
-         (unless (getf conflict :inference-columns)
-           (ereport "0A000" "cannot deparse a stored INSERT with expression inference keys"))
+        ((getf conflict :inference)
          (format stream "(~{~a~^, ~})"
-                 (mapcar column-name (getf conflict :inference-columns)))
+                 (loop for (key collation class) in (getf conflict :inference)
+                       collect (format nil "~a~@[ COLLATE ~a~]~@[ ~a~]"
+                                       (if (eq (first key) :col)
+                                           (funcall column-name (second key))
+                                           (format nil "(~a)" (funcall render key)))
+                                       (when collation (sql-collation-display-name collation))
+                                       class)))
          (when (getf conflict :arbiter-predicate)
            (format stream " WHERE ~a" (funcall render (getf conflict :arbiter-predicate))))))
   (ecase (getf conflict :action)

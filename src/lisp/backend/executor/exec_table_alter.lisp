@@ -2,6 +2,14 @@
 
 (in-package #:pg)
 
+(defun check-constraint-index-keys (index table primary)
+  "A constraint can adopt only ordinary, distinct columns with default ordering."
+  (when (index-has-expressions-p index)
+    (ereport "42809" "index ~s has expressions or a predicate" (pg-index-name index)))
+  (when (pg-index-key-collations index)
+    (ereport "42809" "index ~s does not have default sorting behavior" (pg-index-name index)))
+  (check-distinct-constraint-columns table (pg-index-columns index) primary))
+
 (defun exec-alter-table-using-index (db table ast primary)
   (let* ((index-name (getf ast :using-index))
          (idx (with-write-lock (lookup-index index-name))))
@@ -23,9 +31,7 @@
                  index-name (pg-class-name table)))
       (unless (pg-index-unique-p idx)
         (ereport "42809" "\"~a\" is not a unique index" index-name))
-      (when (index-has-expressions-p idx)
-        (ereport "42809" "index ~s has expressions or a predicate" index-name))
-      (check-distinct-constraint-columns table (pg-index-columns idx) primary)
+      (check-constraint-index-keys idx table primary)
       (when primary
         (when (find-if #'pg-index-primary-p (table-indexes table))
           (ereport "42P16"
@@ -175,9 +181,7 @@
           (ereport "42P16"
                    "multiple primary keys for table \"~a\" are not allowed"
                    (pg-class-name table)))
-        (when (index-has-expressions-p new-idx)
-          (ereport "42809" "index ~s has expressions or a predicate" index-name))
-        (check-distinct-constraint-columns table (pg-index-columns new-idx) t)
+        (check-constraint-index-keys new-idx table t)
         (check-not-null-existing table (pg-index-columns new-idx) new-name)
         (when (or (gethash new-name (database-tables db))
                   (let ((named (gethash new-name (database-indexes db))))

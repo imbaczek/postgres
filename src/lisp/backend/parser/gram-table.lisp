@@ -290,7 +290,7 @@ table actually has TOAST storage. Never put it in the stored options."
           ((match-kw p "collate")
            (when constraint-name (syntax-error p))
            (when collation (ereport "42601" "multiple COLLATE clauses not allowed"))
-           (setf collation (multiple-value-list (parse-collation-name p))))
+           (setf collation (multiple-value-list (parse-optionally-qualified-name p))))
           ((match-kw p "constraint")
            (when constraint-name (syntax-error p))
            (setf constraint-name (pident p)))

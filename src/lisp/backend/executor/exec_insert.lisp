@@ -123,11 +123,13 @@ B-tree key encoding would lose the type-specific values needed by the method."
       (funcall (index-am-insert (index-access-method (pg-index-method index)))
                index (lossy-index-row-value index row) block off)))
 
-(defun insert-tuple-with-unique (table values &key exclude-tid on-success publication-kind before-check toast-reuse compressed-reuse command-id)
+(defun insert-tuple-with-unique (table values &key exclude-tid on-success publication-kind resolve-arbiters before-check
+                                                toast-reuse compressed-reuse command-id)
   "Insert logical VALUES, externalizing them only after uniqueness succeeds.
 Use logical index keys and a physical heap tuple. The sorted index leases
-cover arbitration through index insertion. BEFORE-CHECK can claim an ON
-CONFLICT tuple or request a transaction wait. Drop every lease before a
+cover arbitration through index insertion. RESOLVE-ARBITERS runs before
+taking leases. BEFORE-CHECK can claim a tuple or request a transaction
+wait under the leases. Drop every lease before a
 wait or a new catalog snapshot. ON-SUCCESS can link a claimed predecessor."
   (let* ((xid (get-current-xid))
          (relfilenode (pg-class-relfilenode table))
@@ -152,14 +154,15 @@ wait or a new catalog snapshot. ON-SUCCESS can link a claimed predecessor."
                                  (logical-capture-publications (list table) publication-kind)))))))))
         (loop
           (multiple-value-bind (indexes nodes toast toast-nodes) (capture-insert-indexes table)
-            (let ((expression-keys (prepare-expression-index-row-keys indexes values)))
+            (let* ((expression-keys (prepare-expression-index-row-keys indexes values))
+                   (arbiters (when resolve-arbiters (funcall resolve-arbiters indexes))))
               (loop
                 (let ((wait-xid nil))
                   (with-btree-relation-locks (nodes)
                     (unless (insert-indexes-current-p table indexes :toast toast :toast-nodes toast-nodes)
                       (return))
                     (multiple-value-bind (action payload)
-                        (when before-check (funcall before-check indexes expression-keys))
+                        (when before-check (funcall before-check indexes expression-keys arbiters))
                       (when (eq action :conflict)
                         (return-from insert-tuple-with-unique
                           (values nil nil nil :conflict payload)))

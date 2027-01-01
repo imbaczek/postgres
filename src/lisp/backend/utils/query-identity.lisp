@@ -242,7 +242,8 @@
 (defun statement-conflict-shape (conflict)
   (list :on-conflict
         (getf conflict :action)
-        (getf conflict :inference-columns)
+        (loop for (key collation class) in (getf conflict :inference)
+              collect (list (statement-expression-shape key) collation class))
         (when (getf conflict :constraint) (first (getf conflict :arbiters)))
         (statement-expression-shape (getf conflict :arbiter-predicate))
         (mapcar (lambda (assignment)

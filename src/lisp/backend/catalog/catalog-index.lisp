@@ -45,12 +45,24 @@ Expression indexes can store included values but cannot supply a scan."
 (defun index-stores-tuple-p (index)
   (eq :tuple-v1 (pg-index-leaf-format index)))
 
+(defun index-key-type (table key)
+  (if (integerp key)
+      (pg-column-type (aref (pg-class-columns table) (1- key)))
+      (expr-type key)))
+
+(defun index-key-collation-oid (table key)
+  (if (integerp key)
+      (sql-column-collation-oid (aref (pg-class-columns table) (1- key)))
+      (expr-collation key)))
+
+(defun index-ordering-collations (index table)
+  "Return the effective collation of every comparison key, in index order."
+  (loop for key in (index-key-specifications index)
+        for overrides = (pg-index-key-collations index) then (rest overrides)
+        collect (or (first overrides) (index-key-collation-oid table key))))
+
 (defun index-types (idx class)
-  (let ((columns (pg-class-columns class)))
-    (loop for key in (index-key-specifications idx)
-          collect (if (integerp key)
-                      (pg-column-type (aref columns (1- key)))
-                      (expr-type key)))))
+  (loop for key in (index-key-specifications idx) collect (index-key-type class key)))
 
 (defun index-values (idx values)
   (loop for attnum in (pg-index-columns idx)
@@ -746,9 +758,32 @@ defaults to integer_ops. The catalog source name defaults to the procedure name.
 the C bootstrap class and family identities, input type OID, and Lisp types
 that use the class. The text class also covers binary-compatible varchar.")
 
+(defun sql-btree-operator-class (type)
+  (find-if (lambda (entry) (member type (nthcdr 5 entry))) +sql-btree-operator-classes+))
+
 (defun sql-btree-operator-class-oid (type)
-  (loop for (oid nil nil nil nil . types) in +sql-btree-operator-classes+
-        when (member type types) return oid))
+  (first (sql-btree-operator-class type)))
+
+(defun resolve-btree-operator-class (name schema)
+  "Recognize C pg_opclass.dat names even when no native index can match.
+A known class with a different family or input type is not an unknown name."
+  (if (and (or (null schema) (string= schema "pg_catalog"))
+           (or (find name +sql-btree-operator-classes+ :key #'second :test #'string=)
+               (member name '("bpchar_ops" "bpchar_pattern_ops" "char_ops" "cidr_ops" "enum_ops"
+                              "macaddr_ops" "macaddr8_ops" "money_ops" "multirange_ops"
+                              "oidvector_ops" "range_ops" "record_image_ops" "record_ops"
+                              "text_pattern_ops" "tid_ops" "tsquery_ops" "tsvector_ops"
+                              "varchar_ops" "varchar_pattern_ops") :test #'string=)))
+      name
+      (ereport "42704" "operator class ~s does not exist for access method btree" name)))
+
+(defun resolve-index-option (function reference)
+  "Resolve a qualified collation or operator class in an index definition or inference clause."
+  (when reference
+    (destructuring-bind (name schema) reference
+      (when (and schema (not (sql-namespace-oid schema)))
+        (ereport "3F000" "schema ~s does not exist" schema))
+      (funcall function name schema))))
 
 (defun check-index-key-type (type)
   "Reject types whose non-NULL values lack a B-tree key encoding."
@@ -775,7 +810,7 @@ that use the class. The text class also covers binary-compatible varchar.")
 
 (defun make-index-object (oid name table cols
                           &key unique primary constraint nulls-not-distinct expression-keys
-                            predicate referenced-columns key-names include-columns (method :btree))
+                            predicate referenced-columns key-names key-collations include-columns (method :btree))
   "Create detached INDEX metadata with a previously reserved object ID."
   (when include-columns
     (check-index-key-count (append (or expression-keys cols) include-columns)))
@@ -788,6 +823,7 @@ that use the class. The text class also covers binary-compatible varchar.")
                  :include-columns include-columns
                  :leaf-format (when (eq method :btree) (index-leaf-format table cols include-columns))
                  :expression-keys expression-keys
+                 :key-collations key-collations
                  :key-names (or key-names
                                 (distinct-index-attribute-names
                                  (loop for attnum in (append cols include-columns)

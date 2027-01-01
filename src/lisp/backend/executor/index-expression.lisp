@@ -14,6 +14,21 @@
                 (values t omitted)
                 (values declared-immutable-p 0)))))))
 
+(defun immutable-index-operator-p (node)
+  "Apply the same session-dependence checks to stored and inferred predicates.
+The general literal folder also admits casts and comparisons that use TimeZone."
+  (case (first node)
+    (:cast (immutable-sql-cast-p (expr-type (second node)) (expr-type node)))
+    (:in
+     (loop for (left right) in (getf (cddddr node) :comparisons)
+           always (eq :immutable (btree-comparison-volatility (expr-type left) (expr-type right)))))
+    ((:binop :any :all)
+     (let* ((left (expr-type (third node)))
+            (right (expr-type (fourth node)))
+            (right (or (sql-array-element-type right) right)))
+       (or (eq left right) (not (or (eq left :timestamptz) (eq right :timestamptz))))))
+    (otherwise t)))
+
 (defun index-expression-identical-p (stored query)
   "Compare stored routines by OID, arguments and types, ignoring call spelling."
   (labels ((mutable-call-p (node walk)
@@ -48,6 +63,12 @@
              (not (some-local-plan-expression #'mutable-call-p query))
              (analyzed-expression-identical-p (normalize stored) (normalize query)))
         (analyzed-expression-identical-p stored query))))
+
+(defun index-key-matches-expression-p (key expression)
+  "Recognize a bare column by attribute number or a stored expression by its analyzed tree."
+  (if (integerp key)
+      (and (eq (first expression) :col) (eql key (second expression)))
+      (index-expression-identical-p key expression)))
 
 (defun index-tuple-qualifies-p (index row)
   "Check the stored predicate against logical values. SQL NULL excludes the row."

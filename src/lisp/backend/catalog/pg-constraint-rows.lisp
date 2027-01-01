@@ -161,12 +161,7 @@
                                                  (make-sql-oidvector (vector (pg-index-opclass index)))
                                                  (sql-index-operator-class-vector (index-types index table)))
                          (make-sql-oidvector
-                          (map 'vector
-                               (lambda (key)
-                                 (if (integerp key)
-                                     (sql-column-collation-oid (aref (pg-class-columns table) (1- key)))
-                                     (expr-collation key)))
-                               keys)))
+                          (coerce (index-ordering-collations index table) 'vector)))
                  rows)))
        database :index)
       rows)))

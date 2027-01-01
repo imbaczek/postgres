@@ -8,6 +8,37 @@
          (table (make-pg-class :oid 40 :name "t" :columns (vector column))))
     (values (make-plain-index-definition table ast '(1)) table)))
 
+(cl-spec:defproperty btree-index-collation-roundtrip
+    ((first (range integer 0 2)) (second (range integer 0 2)))
+  (:about index-from-sexp)
+  (:trials (:normal 36))
+  (let* ((names #("\"C\"" "\"POSIX\"" "ucs_basic"))
+         (table (make-pg-class :oid 40 :name "t"
+                               :columns (vector (make-pg-column :attnum 1 :name "v" :type :text :typmod -1))))
+         (sql (format nil "CREATE UNIQUE INDEX ix ON t (v COLLATE ~a, (lower(v) COLLATE ~a))"
+                      (aref names first) (aref names second)))
+         (ast (first (parse-statements sql)))
+         (index (make-analyzed-index-object 41 "ix" table ast))
+         (saved (index-to-sexp index))
+         (copy (index-from-sexp saved))
+         (ddl (catalog-standalone-index-definition-sql copy table))
+         (replay (catalog-index-replay-ast ddl)))
+    (and (equal (getf saved :key-collations)
+                (list (aref #(950 951 962) first) (aref #(950 951 962) second)))
+         (restored-index-layout-p copy table)
+         (index-matches-sexp-p copy saved)
+         (logical-transaction-ddl-ast-p replay)
+         (equal saved (index-to-sexp (make-analyzed-index-object 41 "ix" table replay))))))
+
+(rove:deftest indexam-unique-collations-survive-catalog-and-logical-ddl
+    (unit-check-property 'btree-index-collation-roundtrip)
+  (multiple-value-bind (index table)
+      (indexam-test-definition "create index ix on t (v)" :int4)
+    (dolist (invalid '((950) (0) (nil) (950 951) (950 . 951) 950 "C"))
+      (let ((saved (index-to-sexp index)))
+        (setf (getf saved :key-collations) invalid)
+        (rove:ok (not (restored-index-layout-p (index-from-sexp saved) table)))))))
+
 (rove:deftest indexam-identity-survives-catalog-and-logical-ddl
     (loop for (suffix type method class pages) in
           '(("gin (v)" :jsonb :gin 10091 nil)

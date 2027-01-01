@@ -2,7 +2,8 @@
 
 (in-package #:pg)
 
-(defun parse-collation-name (p)
+(defun parse-optionally-qualified-name (p)
+  "Return the object name and its optional schema as separate values."
   (let ((first (pident p)))
     (if (match-punct p #\.)
         (values (pident p) first)

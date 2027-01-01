@@ -120,6 +120,10 @@ Ordinary indexes have no predicate and need no table lookup."
                (nkeys (length (index-key-specifications index))))
            (loop for key in (index-attribute-specifications index) for number from 1
                  for names = (pg-index-key-names index) then (cdr names)
+                 for overrides = (pg-index-key-collations index) then (cdr overrides)
+                 for collation = (if (<= number nkeys)
+                                     (or (first overrides) (index-key-collation-oid table key))
+                                     0)
                  for column = (when (integerp key) (aref (pg-class-columns table) (1- key)))
                  for storage = (and (eq :gin (pg-index-method index))
                                     (seventh (assoc (pg-index-opclass index) +lossy-index-classes+)))
@@ -128,11 +132,11 @@ Ordinary indexes have no predicate and need no table lookup."
                                                  (or storage (pg-column-type column))
                                                  number (if storage -1 (pg-column-typmod column))
                                                  nil (unless storage (pg-column-effective-storage column)) nil nil nil
-                                                 (if (<= number nkeys) (sql-column-collation-oid column) 0)
+                                                 collation
                                                  (<= number nkeys))
                               (sql-attribute-row (pg-index-oid index) (or (car names) "expr") (expr-type key)
                                                  number (expr-typmod key) nil nil nil nil nil
-                                                 (expr-collation key) t))
+                                                 collation t))
                           rows))))
        database :index)
       (maphash

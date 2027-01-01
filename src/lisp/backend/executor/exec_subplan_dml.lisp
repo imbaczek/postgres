@@ -136,7 +136,7 @@ or an omitted column's default, even for an ordinary target."
                     *disposable-insert-rows*))
     *disposable-insert-rows*))
 
-(defun analyze-dml-subqueries (ast &key deparse-p)
+(defun analyze-dml-subqueries (ast &key deparse-p defer-inference-p)
   (when (eq (getf ast :type) :merge)
     (when (getf ast :with-recursive)
       (ereport "42601" "WITH RECURSIVE is not supported for MERGE statement"))
@@ -224,7 +224,8 @@ or an omitted column's default, even for an ordinary target."
                 (dolist (assignment sets) (push (list :expr (cdr assignment)) targets)))
               (let* ((conflict (when (getf ast :on-conflict)
                                  (progn (setf (getf *select-analysis-frame* :kind) :on-conflict)
-                                        (prepare-on-conflict table (getf ast :on-conflict) (getf ast :alias) scope-table))))
+                                        (prepare-on-conflict table (getf ast :on-conflict) (getf ast :alias)
+                                                             scope-table (or deparse-p defer-inference-p)))))
                      (returning (if (or merge-p (eq (getf ast :type) :update))
                                     early-returning
                                     (prepare-dml-returning ast scope-table dml-source returning-identities table))))
@@ -281,16 +282,18 @@ or an omitted column's default, even for an ordinary target."
                                        append (getf arm :attnums)
                                        append (mapcar (lambda (item) (pg-column-attnum (car item)))
                                                       (getf arm :sets)))
-                                 (getf (getf prepared :conflict) :inference-columns)
                                  (mapcar (lambda (item) (pg-column-attnum (car item))) (getf prepared :sets))
                                  (mapcar (lambda (item) (pg-column-attnum (car item)))
                                          (getf (getf prepared :conflict) :sets)))))
     ;; The joined DML source projects every input slot for execution. The
     ;; enclosing DML expressions identify the slots the SQL actually reads.
     (let ((source (getf prepared :dml-source))
+          (inference (getf (getf prepared :conflict) :inference))
           (predicate (getf (getf prepared :conflict) :arbiter-predicate)))
-      (when (or source predicate)
+      (when (or source inference)
         (setf prepared (copy-list prepared)))
+      (dolist (element inference)
+        (push (list :expr (first element)) (getf prepared :targets)))
       (when predicate
         (setf (getf prepared :targets)
               (cons (list :expr predicate) (getf prepared :targets))))

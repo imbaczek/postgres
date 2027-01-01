@@ -46,6 +46,17 @@ class QueryConnection(RawConnection):
         return super().query(sql)
 
 
+def paired_statement(peers, sql, error=None):
+    """Compare metadata, rows, tags and the expected success or SQLSTATE."""
+    reference, native = results = [peer.observe(sql) for peer in peers]
+    assert reference == native, (sql, results)
+    if error:
+        assert reference == ("error", error), (sql, results)
+    else:
+        assert reference[0] == "rows", (sql, results)
+        return reference[2]
+
+
 SETUP = (
     "CREATE TABLE subq_outer (id int, label varchar(20))",
     "CREATE TABLE subq_inner (owner int, value int, label varchar(20))",

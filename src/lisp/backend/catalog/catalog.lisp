@@ -139,6 +139,7 @@ so a retained plan never sees part of a change."
   include-columns   ; non-key heap attnums, including repeated positions
   leaf-format       ; NIL, :key-v1 or :tuple-v1
   expression-keys   ; ordered attnums and analyzed scalar expressions
+  key-collations    ; optional per-key overrides, NIL entries inherit from the key
   key-names         ; definition-time names of index attributes
   predicate
   referenced-columns

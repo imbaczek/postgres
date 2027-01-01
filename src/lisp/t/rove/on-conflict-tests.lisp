@@ -20,6 +20,80 @@
                          :columns '(2) :unique-p t :constraint-p t :constraint-oid 104 :valid-p t))
     (funcall function table)))
 
+(defun prepare-test-upsert (table target)
+  (let ((sql (format nil "INSERT INTO upsert_fixture VALUES (1,2) ON CONFLICT ~a DO NOTHING" target)))
+    (prepare-on-conflict table (getf (first (parse-statements sql)) :on-conflict) nil)))
+
+(defun add-test-upsert-index (table definition)
+  (let* ((sql (format nil "CREATE UNIQUE INDEX only_live ON upsert_fixture ~a" definition))
+         (index (make-analyzed-index-object 105 "only_live" table (first (parse-statements sql)))))
+    (setf (gethash "only_live" (database-indexes (current-database))) index
+          (pg-index-valid-p index) t)
+    (push 105 (pg-class-indexes table))
+    index))
+
+(cl-spec:defproperty on-conflict-partial-boundary
+    ((cut (range integer 1 1000)) (delta (range integer -1 1)))
+  (:about prepare-on-conflict)
+  (:trials (:normal 64))
+  (call-with-on-conflict-analysis-fixture
+   (lambda (table)
+     (add-test-upsert-index table (format nil "((value * 2)) WHERE id >= ~d" cut))
+     (let ((target (format nil "((value * 2)) WHERE id >= ~d" (+ cut delta))))
+       (handler-case
+           (and (equal '(105) (getf (prepare-test-upsert table target) :arbiters))
+                (>= delta 0))
+         (pg-error (e) (and (< delta 0) (equal (pg-error-sqlstate e) "42P10"))))))))
+
+(cl-spec:defproperty on-conflict-disjunctive-boundary
+    ((cut (range integer 3 999))
+     (first (range integer -2 2))
+     (second (range integer -2 2)))
+  (:about prepare-on-conflict index-predicate-implied-p)
+  (:trials (:normal 64))
+  (call-with-on-conflict-analysis-fixture
+   (lambda (table)
+     (add-test-upsert-index table (format nil "((value * 2)) WHERE id >= ~d" cut))
+     (let ((target (format nil "((value * 2)) WHERE id = ~d OR (value > 0 AND id >= ~d)"
+                           (+ cut first) (+ cut second))))
+       (handler-case
+           (and (equal '(105) (getf (prepare-test-upsert table target) :arbiters))
+                (>= (min first second) 0))
+         (pg-error (e) (and (< (min first second) 0) (equal (pg-error-sqlstate e) "42P10"))))))))
+
+(rove:deftest on-conflict-partial-expression-keys
+    (unit-check-property 'on-conflict-partial-boundary)
+  (unit-check-property 'on-conflict-disjunctive-boundary)
+  (call-with-on-conflict-analysis-fixture
+   (lambda (table)
+     (let ((index (add-test-upsert-index table "(id, (value * 2)) WHERE id >= 3")))
+       (dolist (key '("((value * 2), id) WHERE id >= 4 AND value <> 0"
+                      "(id, id, (value * 2), (value * 2)) WHERE id >= 3"))
+         (let ((conflict (prepare-test-upsert table key)))
+           (rove:ok (equal '(105) (getf conflict :arbiters)) key)))
+       (dolist (key '("(id, (value * 2))" "(id, (value * 2)) WHERE id >= 2"
+                      "((value * 2)) WHERE id >= 3" "(id, (value * 3)) WHERE id >= 3"))
+         (rove:ok (signals-sqlstate-p "42P10" (prepare-test-upsert table key)) key))
+       (let* ((target "(id, (value * 2)) WHERE id >= 3")
+              (conflict (prepare-test-upsert table target)))
+         (setf (pg-index-valid-p index) nil)
+         (rove:ok (signals-sqlstate-p "42P10" (refresh-on-conflict-arbiters table conflict)))
+         (setf (pg-index-valid-p index) t)
+         (refresh-on-conflict-arbiters table conflict)
+         (setf (pg-index-valid-p index) nil)
+         (refresh-on-conflict-arbiters table conflict)
+         (rove:ok (equal '(105) (getf conflict :arbiters)))
+         (rove:ok (signals-sqlstate-p "42P10" (prepare-test-upsert table target))))))))
+
+(rove:deftest on-conflict-target-qualifiers
+    (call-with-on-conflict-analysis-fixture
+     (lambda (table)
+       (rove:ok (equal '(101) (getf (prepare-test-upsert table "(id pg_catalog.int4_ops)") :arbiters)))
+       (dolist (key '("(id COLLATE \"C\")" "(id int8_ops)" "(id, id int2_ops)"
+                      "(id ASC)" "(id NULLS LAST)"))
+         (rove:ok (signals-sqlstate-p "42P10" (prepare-test-upsert table key)) key))
+       (rove:ok (signals-sqlstate-p "42704" (prepare-test-upsert table "(id bogus_ops)"))))))
+
 (rove:deftest on-conflict-arbiter-inference
     (call-with-on-conflict-analysis-fixture
      (lambda (table)
@@ -44,8 +118,9 @@
            (rove:ok (equal '(101) (getf conflict :arbiters)))
            (refresh-on-conflict-arbiters table conflict)
            (rove:ok (equal '(101) (getf conflict :arbiters)))
-           (setf (getf conflict :inference-columns) '(1 2))
+           (setf (pg-index-columns index) '(1 2))
            (rove:ok (signals-sqlstate-p "42P10" (refresh-on-conflict-arbiters table conflict))))
+         (setf (pg-index-columns index) '(1 1))
          (rove:ok (signals-sqlstate-p "42P10" (prepare-on-conflict table (getf invalid :on-conflict) nil)))))))
 
 (rove:deftest on-conflict-refresh-targetless-new-index

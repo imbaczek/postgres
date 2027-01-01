@@ -18,65 +18,199 @@
                        :columns (append (select-scope-columns target) (select-relation-columns excluded))
                        :width (* 2 width))))
 
-(defun on-conflict-index-matches-columns-p (index columns)
-  ;; Both sides represent attribute sets, even when the index repeats a column.
-  (let ((attributes (pg-index-columns index)))
-    (and (not (index-has-expressions-p index))
-         (subsetp columns attributes :test #'=)
-         (subsetp attributes columns :test #'=))))
+(defun analyze-inference-element (element scope)
+  (destructuring-bind (raw collation class) element
+    (let ((expression (analyze-expr raw scope))
+          (oid (resolve-index-option #'resolve-sql-collation collation))
+          (name (resolve-index-option #'resolve-btree-operator-class class)))
+      ;; infer_collation_opclass_match compares family AND input type.
+      ;; These aliases share both with a default class. int4/int8 do not.
+      (list expression oid (cond ((equal name "varchar_ops") "text_ops")
+                                 ((equal name "cidr_ops") "inet_ops")
+                                 (t name))))))
 
-(defun on-conflict-arbiter-oids (indexes constraint inference-p columns &optional admitted)
-  "Find the ready unique indexes that arbitrate a conflict.
-New inference requires a valid match because a ready index may be incomplete.
-ADMITTED contains arbiters already inferred after this writer registered."
-  (cond
-    (constraint
-     (let ((index (find constraint indexes :key #'pg-index-name :test #'string=)))
-       (unless (and index (pg-index-unique-p index) (pg-index-valid-p index)
-                    (pg-index-constraint-p index))
-         (ereport "42704" "constraint \"~a\" does not exist" constraint))
-       (list (pg-index-oid index))))
-    (inference-p
-     (let ((valid nil))
-       (let ((arbiters (loop for index in indexes
-                             when (and (pg-index-unique-p index)
-                                       (on-conflict-index-matches-columns-p index columns))
-                               collect (pg-index-oid index)
-                               and do (when (pg-index-valid-p index) (setf valid t)))))
-         (unless (or valid (some (lambda (oid) (member oid admitted :test #'eql)) arbiters))
+(defun inference-proof-expression (expression)
+  "Compare resolved collation OIDs and bound constants, ignoring redundant
+COLLATE spelling. Preserve the analyzed tree for deparsing and fingerprinting."
+  (labels ((needs-copy-p (node walk)
+             (declare (ignore walk))
+             (or (bound-scan-parameter-p node) (member :collate-clause-p node)))
+           (normalize (node)
+             (cond ((atom node) node)
+                   ((bound-scan-parameter-p node)
+                    (list* :const (query-parameter-slot (second node) *query-parameter-values*) (cddr node)))
+                   (t
+                    (let* ((copy (map-local-expression-operands #'normalize node))
+                           (annotation (member :collation-oid copy)))
+                      (when (and annotation (getf annotation :explicit-collation-p))
+                        ;; Rebuild the ordinary implicit annotation, including
+                        ;; its absence for the type default.
+                        (let ((oid (second annotation)))
+                          (setf copy (ldiff copy annotation))
+                          (remf annotation :collation-oid)
+                          (remf annotation :explicit-collation-p)
+                          (remf annotation :collate-clause-p)
+                          (nconc (annotate-expression-collation copy oid nil) annotation)))
+                      copy)))))
+    (if (and (consp expression) (not (eq (first expression) :col))
+             (some-local-plan-expression #'needs-copy-p expression))
+        (normalize expression)
+        expression)))
+
+(defun inference-boolean-test (term invert)
+  "Reduce Boolean equality as in simplify_boolean_equality. IS TRUE and
+IS NOT FALSE are distinct tests. Only invert scalar null tests, since a
+row with some NULL fields can fail both row tests."
+  (when (eq (first term) :binop)
+    (let ((column (third term)) (literal (fourth term)) (op (second term)))
+      (when (eq (first literal) :col) (rotatef column literal))
+      (when (and (eq (first column) :col) (eq (expr-type column) :bool)
+                 (member (first literal) '(:bool :const)) (eq (expr-type literal) :bool)
+                 (typep (second literal) 'boolean) (member op '("=" "<>") :test #'string=))
+        (unless (eq (second literal) (string= op "=")) (setf invert (not invert)))
+        (setf term column))))
+  (cond ((not invert) term)
+        ((and (eq (first term) :is-null) (eq (first (second term)) :col)
+              (not (eq (expr-type (second term)) :record)))
+         (list* :is-null (second term) (not (third term)) (cdddr term)))
+        (t
+         (let ((negator (when (eq (first term) :binop)
+                          (sql-catalog-binary-negator
+                           (second term) (expr-type (third term)) (expr-type (fourth term))))))
+           (if negator (list* :binop negator (cddr term))
+               (list :not term :type :bool :typmod -1))))))
+
+(defun inference-predicate-atom (term invert)
+  "Fold immutable Boolean literals only. An explicit NULL may still prove
+a scalar IS NOT NULL, but FALSE and NULL are distinct predicates."
+  (flet ((session-dependent-p (node walk)
+           (declare (ignore walk))
+           (not (immutable-index-operator-p node))))
+    (if (and (eq (expr-type term) :bool)
+             (immutable-literal-expression-p term)
+             (not (some-local-plan-expression #'session-dependent-p term)))
+        (let ((value (eval-expr term #())))
+          (list :bool (if (and invert (not (eq value +null+))) (not value) value)
+                :type :bool :typmod -1))
+        (inference-boolean-test term invert))))
+
+(defun inference-predicate (expression)
+  "Simplify the whole inference WHERE before splitting it into conjuncts.
+As in prepqual.c, a false or NULL conjunct defeats the whole proof.
+Preserve the original tree for deparsing and fingerprinting."
+  (labels ((combine (and-p left right original)
+             (cond ((and (eq (first left) :bool) (eq (first right) :bool))
+                    (list :bool (if and-p (sql-3val-and (second left) (second right))
+                                    (sql-3val-or (second left) (second right)))
+                          :type :bool :typmod -1))
+                   ((eq (first left) :bool)
+                    (if (eq and-p (true-p (second left))) right
+                        (list :bool (not and-p) :type :bool :typmod -1)))
+                   ((eq (first right) :bool) (combine and-p right left original))
+                   (t
+                    (let ((op (if and-p :and :or)))
+                      (if (and (eq (first original) op) (eq (second original) left)
+                               (eq (third original) right))
+                          original
+                          (list* op left right (cdddr original)))))))
+           (walk (term invert)
+             (case (first term)
+               (:not (walk (second term) (not invert)))
+               ((:and :or)
+                (combine (not (eq invert (eq (first term) :and)))
+                         (walk (second term) invert) (walk (third term) invert) term))
+               (otherwise (inference-predicate-atom term invert)))))
+    (when expression
+      (let ((predicate (walk (inference-proof-expression expression) nil)))
+        (unless (and (eq (first predicate) :bool) (true-p (second predicate))) predicate)))))
+
+(defun inference-proof-elements (inference)
+  (if (every (lambda (item) (eq (caar item) :col)) inference)
+      inference
+      (loop for element in inference
+            collect (cons (inference-proof-expression (first element)) (rest element)))))
+
+(defun inference-element-matches-key-p (table element key override)
+  "All restrictions of one inference element must hold for the same key."
+  (destructuring-bind (expression collation class) element
+    (and (index-key-matches-expression-p key expression)
+         ;; A COLLATE inside the expression is part of the expression itself.
+         ;; Analysis records it directly on :COL, which otherwise compares by number.
+         (or (not (integerp key)) (= (expr-collation expression) (index-key-collation-oid table key)))
+         (or (null collation) (= collation (or override (index-key-collation-oid table key))))
+         (or (null class) (equal class (second (sql-btree-operator-class (index-key-type table key))))))))
+
+(defun on-conflict-index-matches-p (table index inference conjuncts)
+  "Compare key sets in both directions. Repetition and INCLUDE columns do not
+count. The inference WHERE proves the stored predicate, never filters a row."
+  (let ((keys (if (pg-index-expression-keys index)
+                  (mapcar #'inference-proof-expression (index-key-specifications index))
+                  (pg-index-columns index))))
+    (and (loop for element in inference
+               always (loop for key in keys
+                            for overrides = (pg-index-key-collations index) then (rest overrides)
+                              thereis (inference-element-matches-key-p table element key (first overrides))))
+         ;; Repeated keys can have different collations. Every requested
+         ;; restriction needs a match, but need not apply to every occurrence.
+         (loop for key in keys
+               always (loop for (expression) in inference
+                              thereis (index-key-matches-expression-p key expression)))
+         (index-predicate-implied-p (inference-predicate (pg-index-predicate index)) conjuncts))))
+
+(defun on-conflict-arbiter-oids (table indexes conflict &optional admitted)
+  "Find ready unique arbiters. A new inference needs at least one valid
+match. Keep ready replacements and the arbiters of an admitted writer."
+  (let ((constraint (getf conflict :constraint))
+        (inference (getf conflict :inference)))
+    (cond
+      (constraint
+       (let ((index (find constraint indexes :key #'pg-index-name :test #'string=)))
+         (unless (and index (pg-index-unique-p index) (pg-index-valid-p index)
+                      (pg-index-constraint-p index))
+           (when (table-constraint-name-used-p table constraint)
+             (ereport "42809" "constraint in ON CONFLICT clause has no associated index"))
+           (ereport "42704" "constraint \"~a\" does not exist" constraint))
+         (list (pg-index-oid index))))
+      (inference
+       (let* ((valid nil)
+              (conjuncts (where-conjuncts (inference-predicate (getf conflict :arbiter-predicate))))
+              (elements (inference-proof-elements inference))
+              (arbiters (loop for index in indexes
+                              when (and (pg-index-unique-p index)
+                                        (or (pg-index-valid-p index) (not (pg-index-partitioned-p index)))
+                                        (on-conflict-index-matches-p table index elements conjuncts))
+                                collect (pg-index-oid index)
+                                and do (when (pg-index-valid-p index) (setf valid t)))))
+         (unless (or valid (intersection arbiters admitted))
            (ereport "42P10" "there is no unique or exclusion constraint matching the ON CONFLICT specification"))
-         arbiters)))
-    (t (loop for index in indexes
-             when (pg-index-unique-p index) collect (pg-index-oid index)))))
+         arbiters))
+      (t (loop for index in indexes when (pg-index-unique-p index) collect (pg-index-oid index))))))
 
-(defun prepare-on-conflict (table raw alias &optional (scope-table table))
+(defun prepare-on-conflict (table raw alias &optional (scope-table table) defer-inference-p)
   (when raw
-    (let* ((target-scope (make-base-select-scope (pg-class-name scope-table) alias scope-table))
-           (indexes (ready-unique-indexes table))
-           (constraint (getf raw :constraint))
-           (inference (getf raw :columns))
-           (columns nil)
-           (arbiters nil)
-           (targets nil)
-           (sets nil)
-           (where-target nil)
-           (arbiter-predicate nil)
-           (expression-scope nil))
-      (when inference
-        (let ((simple-p t))
-          (dolist (raw-expression inference)
-            (let ((expression (analyze-expr raw-expression target-scope)))
-              (if (eq (first expression) :col)
-                  (pushnew (second expression) columns :test #'=)
-                  (setf simple-p nil))))
-          (unless simple-p
-            (setf columns nil))))
-      (setf arbiters (on-conflict-arbiter-oids indexes constraint inference columns))
-      (when (getf raw :predicate)
-        (let ((*select-sublinks-allowed-p* nil))
-          (setf arbiter-predicate
-                (coerce-boolean-expression
-                 (analyze-expr (getf raw :predicate) target-scope) "ON CONFLICT"))))
+    (let ((conflict (list :action (getf raw :action) :arbiters nil :admitted-indexes nil
+                          :constraint (getf raw :constraint) :inference nil :arbiter-predicate nil))
+          (targets nil) (sets nil) (where-target nil) (expression-scope nil))
+      (when (getf raw :inference)
+        (let ((scope (make-base-select-scope (pg-class-name scope-table) alias scope-table))
+              (*select-sublinks-allowed-p* nil)
+              (*select-set-functions-allowed-p* nil)
+              (*select-aggregate-analysis* nil)
+              (*aggregate-disallowed-context* "index expressions"))
+          (setf (getf conflict :inference)
+                (loop for element in (getf raw :inference)
+                      collect (analyze-inference-element element scope)))
+          (when (getf raw :predicate)
+            (let ((*aggregate-disallowed-context* "index predicates"))
+              (setf (getf conflict :arbiter-predicate) (analyze-expr (getf raw :predicate) scope))))))
+      ;; Parse and Describe validate names and types. Bind has the parameter
+      ;; values needed to choose indexes, as in C's infer_arbiter_indexes.
+      (if defer-inference-p
+          (let ((name (getf conflict :constraint)))
+            (when (and name (not (table-constraint-name-used-p table name)))
+              (ereport "42704" "constraint \"~a\" does not exist" name)))
+          (setf (getf conflict :arbiters)
+                (on-conflict-arbiter-oids table (ready-unique-indexes table) conflict)))
       (when (eq (getf raw :action) :update)
         (let ((scope (on-conflict-expression-scope scope-table alias)))
           (setf expression-scope scope)
@@ -90,26 +224,23 @@ ADMITTED contains arbiters already inferred after this writer registered."
             (setf where-target (list :expr (analyze-boolean-operand
                                             (getf raw :where) scope "ON CONFLICT DO UPDATE WHERE")))
             (push where-target targets))))
-      (list :action (getf raw :action) :arbiters arbiters :arbiters-admitted-p nil
-            :source-presence (if expression-scope
-                                 (map 'vector #'select-relation-identity
-                                      (select-scope-relations expression-scope))
-                                 #())
-            :arbiter-predicate arbiter-predicate
-            :constraint constraint :inference-p (not (null inference)) :inference-columns columns
-            :sets (sort sets #'< :key (lambda (item) (pg-column-attnum (car item)))) :where-target where-target :targets (nreverse targets)))))
+      (nconc conflict
+             (list :source-presence (if expression-scope
+                                        (map 'vector #'select-relation-identity
+                                             (select-scope-relations expression-scope))
+                                        #())
+                   :sets (sort sets #'< :key (lambda (item) (pg-column-attnum (car item))))
+                   :where-target where-target :targets (nreverse targets))))))
 
 (defun refresh-on-conflict-arbiters (table conflict)
   "Resolve arbiters after writer admission, preserving a bound portal's choices."
   (when conflict
-    (setf (getf conflict :arbiters)
-          (on-conflict-arbiter-oids (ready-unique-indexes table)
-                                    (getf conflict :constraint)
-                                    (getf conflict :inference-p)
-                                    (getf conflict :inference-columns)
-                                    (when (getf conflict :arbiters-admitted-p)
-                                      (getf conflict :arbiters)))
-          (getf conflict :arbiters-admitted-p) t)))
+    (let ((indexes (ready-unique-indexes table)))
+      (setf (getf conflict :arbiters)
+            (on-conflict-arbiter-oids table indexes conflict
+                                      (when (getf conflict :admitted-indexes)
+                                        (getf conflict :arbiters)))
+            (getf conflict :admitted-indexes) indexes))))
 
 (defun find-on-conflict-tuple (table values indexes arbiters expression-keys)
   (let ((wait nil) (found nil) (xid (backend-xid *backend*)))
@@ -173,38 +304,39 @@ The claim lasts until transaction end, even when WHERE rejects the row."
                  (let ((owner (claim-on-conflict-row-lock rel block offnum xid)))
                    (return (if owner (values :wait owner) (values :conflict tuple)))))))))))))
 
-(defun insertion-arbiter-oids (indexes conflict target)
-  "Map explicit parent arbiters to their physical descendants. A leaf
-can have extra unique indexes. Only targetless DO NOTHING treats every
-one of them as an arbiter."
-  (let ((constraint (getf conflict :constraint))
-        (inference (getf conflict :inference-p))
-        (admitted (when (getf conflict :arbiters-admitted-p) (getf conflict :arbiters))))
-    (if (and target (or constraint inference))
-        (let ((result (loop for index in indexes
-                            when (member (pg-index-parent-index-oid index) admitted)
-                              collect (pg-index-oid index))))
-          (unless (and result (= (length result) (length admitted)))
-            (ereport "40001" "partition conflict arbiters changed during INSERT"))
-          result)
-        (on-conflict-arbiter-oids indexes constraint inference (getf conflict :inference-columns) admitted))))
+(defun insertion-arbiter-oids (table indexes conflict target)
+  "Map explicit parent arbiters to physical descendants. Only targetless
+DO NOTHING can arbitrate against an unrelated unique index on the leaf."
+  (let ((admitted (getf conflict :arbiters))
+        (remaining (getf conflict :admitted-indexes)))
+    (cond
+      ((and target (or (getf conflict :constraint) (getf conflict :inference)))
+       (let ((result (loop for index in indexes
+                           when (member (pg-index-parent-index-oid index) admitted)
+                             collect (pg-index-oid index))))
+         (unless (and result (= (length result) (length admitted)))
+           (ereport "40001" "partition conflict arbiters changed during INSERT"))
+         result))
+      ;; Avoid repeating expression and predicate proofs per tuple. A concurrent
+      ;; build can publish a ready index after admission, so compare identities.
+      ((and (loop for index in indexes
+                  always (or (not (pg-index-unique-p index)) (eq index (pop remaining))))
+            (null remaining))
+       admitted)
+      (t (on-conflict-arbiter-oids table indexes conflict admitted)))))
 
 (defun insert-tuple-on-conflict (table values conflict target cid &key compressed-reuse datum-origins parent-references)
   (let ((*datum-origin-capture* t) (*query-row-origins* nil)
                                    (*partition-target-toast* (when target (partition-target-toast target))))
     (loop
       (multiple-value-bind (block off publications action tuple)
-          (insert-tuple-with-unique
-           table values :publication-kind :insert :compressed-reuse compressed-reuse :command-id cid
-           :before-check
-           (when conflict
-             (let ((resolved :unresolved) (arbiters nil))
-               (lambda (indexes expression-keys)
-                 (unless (eq resolved indexes)
-                   (setf resolved indexes
-                         arbiters
-                         (insertion-arbiter-oids indexes conflict target)))
-                 (claim-on-conflict-candidate table values conflict indexes arbiters expression-keys cid)))))
+          (flet ((resolve (indexes) (insertion-arbiter-oids table indexes conflict target))
+                 (claim (indexes expression-keys arbiters)
+                   (claim-on-conflict-candidate table values conflict indexes arbiters expression-keys cid)))
+            (declare (dynamic-extent #'resolve #'claim))
+            (insert-tuple-with-unique
+             table values :publication-kind :insert :compressed-reuse compressed-reuse :command-id cid
+             :resolve-arbiters #'resolve :before-check #'claim))
         (unless (eq action :conflict)
           (logical-note-row-change :insert table :new-values values :publication-selection publications)
           (return (values :insert values nil nil block off)))

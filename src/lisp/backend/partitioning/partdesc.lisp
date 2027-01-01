@@ -192,6 +192,7 @@ Local indexes with different definitions remain independent."
   (and (usable-plain-index-p child)
        (eq (pg-index-method parent) (pg-index-method child))
        (eql (pg-index-opclass parent) (pg-index-opclass child))
+       (equal (pg-index-key-collations parent) (pg-index-key-collations child))
        (eql (pg-index-pages-per-range parent) (pg-index-pages-per-range child))
        (not (pg-index-partitioned-p child)) (pg-index-relfilenode child)
        (equal (partition-index-columns bound parent) (pg-index-columns child))

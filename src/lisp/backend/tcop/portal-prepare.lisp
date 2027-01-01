@@ -95,7 +95,8 @@
     ((:do :move-cursor :deallocate :set :reset) nil)
     (:copy-from (copy-from-target ast) nil)
     (otherwise
-     (mapcar #'target->result-column (getf (prepare-dml-subqueries ast) :returning)))))
+     (let ((prepared (plan-dml-subqueries (analyze-dml-subqueries ast :defer-inference-p t))))
+       (mapcar #'target->result-column (getf prepared :returning))))))
 
 (defun extended-result-signature (columns)
   "Match C equalRowTypes for supported scalar result attributes."

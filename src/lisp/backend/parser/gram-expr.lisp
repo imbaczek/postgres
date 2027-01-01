@@ -391,6 +391,38 @@ Arithmetic binds more tightly; comparison and boolean operators bind less tightl
                (setf left (list :binop operator left (parse-timezone-expression p)))))
     left))
 
+(defun parse-index-key (p)
+  "Read a column name, a function call, or a parenthesized expression."
+  (if (match-punct p #\()
+      (with-parens (p :opening-consumed t) (parse-expr p))
+      (let* ((quoted-p (token-quoted-p (pcur p)))
+             (name (pident p)))
+        (cond ((match-punct p #\.)
+               (let ((function (pident p)))
+                 (expect-punct p #\()
+                 (parse-function-call p function name nil t)))
+              ((match-punct p #\()
+               (parse-function-call p name nil nil t quoted-p))
+              (t name)))))
+
+(defun parse-btree-index-element (p &key inference-p)
+  "Read the key and its outer options. Keep plain DDL keys as names so
+they retain the ordinary column-only build and partition paths."
+  (let* ((key (parse-index-key p))
+         (collation (when (match-kw p "collate")
+                      (multiple-value-list (parse-optionally-qualified-name p))))
+         (class (when (and (eq (pkind p) :ident)
+                           (not (or (kw-p p "asc") (kw-p p "desc") (kw-p p "nulls"))))
+                  (multiple-value-list (parse-optionally-qualified-name p)))))
+    (cond (inference-p
+           (when (and class (punct-p p #\())
+             (ereport "42P10" "operator class options are not allowed in ON CONFLICT clause"))
+           (when (or (kw-p p "asc") (kw-p p "desc") (kw-p p "nulls"))
+             (ereport "42P10" "ordering options are not allowed in ON CONFLICT clause"))
+           (list (if (stringp key) (list :column key) key) collation class))
+          ((or collation class) (list :index-element key collation class))
+          (t key))))
+
 (defun parse-postfix-expression (p)
   (let* ((bare-array-p (kw-p p "array"))
          (expression (parse-primary p)))
@@ -398,7 +430,7 @@ Arithmetic binds more tightly; comparison and boolean operators bind less tightl
       (cond
         ((and (kw-p p "collate") (not (column-default-collation-p p)))
          (pnext p)
-         (multiple-value-bind (name schema) (parse-collation-name p)
+         (multiple-value-bind (name schema) (parse-optionally-qualified-name p)
            (setf expression (list :collate expression name schema))))
         ((match-op p "::")
          (multiple-value-bind (type typmod) (parse-cast-type p t)

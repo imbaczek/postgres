@@ -2,6 +2,7 @@
 import sys
 from pathlib import Path
 from subqueries import QueryConnection
+import dml_arbiters
 from dml_resources import check as check_resources
 from dml_concurrency import check as check_concurrency
 from subqueries_concurrency import control
@@ -239,6 +240,7 @@ def check(reference, native, base, socket):
             else:
                 print(f"dml: {index}: PASS", flush=True)
         assert not failures, failures
+        dml_arbiters.check(peers)
         print(f"dml: {len(CASES)} C differential cases PASS", flush=True)
     finally:
         for peer in peers:
@@ -253,6 +255,7 @@ def check_restart(reference, native, base, socket):
     print("dml: UPDATE and ON CONFLICT heap successor links survive restart PASS", flush=True)
     peers = [QueryConnection(port, "dml-restart") for port in (reference, native)]
     try:
+        dml_arbiters.check_restart(peers)
         for sql in ("SELECT id,label,v FROM dml_target ORDER BY id",
                     "SELECT * FROM dml_nullable", "SELECT * FROM dml_self ORDER BY id",
                     "SELECT count(*),sum(id) FROM dml_generated",
