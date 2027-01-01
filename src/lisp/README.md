@@ -95,23 +95,21 @@ preserve HBA policy and persisted SCRAM roles. Supported role and grant changes
 are transactional and survive restart and native clone; rolled-back changes do
 not persist.
 
-`bin/initdb` and SQL password changes load `libpq.so.5`. Use a matching libpq
-for these processes and for clients. PostgreSQL
+Run `./build-client.sh` before using password creation or SCRAM. It builds
+the checkout's libpq, psql and physical replication helper under
+`libexec/pg-client/`. A clean checkout needs the C PostgreSQL build tools,
+including make, a C compiler, Perl, Flex and Bison. The script can also
+reuse a configured PostgreSQL build from this checkout when given its build
+directory. Package the resulting directory with pg-lisp. No compiler runs
+at login or during an SQL password change.
+
+Use `bin/psql` for the matching client. PostgreSQL
 [16951c4ef81](https://github.com/postgres/postgres/commit/16951c4ef81)
-changed SASLprep ordering for some Unicode inputs. Even two builds reporting
-the same development version can disagree. A mismatch can prevent login.
-Physical copies keep the original verifier.
-
-Run `python3 t/interop/scram-wire.py` from `src/lisp` with the intended service
-environment and client on `PATH`. It uses disposable roles, reports the loaded
-verifier library on Linux, and checks the client's behavior. To require the
-corrected behavior with a specific PostgreSQL installation, run
-
-```sh
-prefix=/path/to/postgresql
-PATH="$prefix/bin:$PATH" LD_LIBRARY_PATH="$prefix/lib" \
-  python3 t/interop/scram-wire.py --require-corrected-saslprep
-```
+changed the order of SASLprep checks. Other clients can disagree for some
+Unicode passwords even when they report the same development version.
+Run `python3 t/interop/scram-wire.py` to check the packaged client against
+both native bootstrap and SQL password creation. Physical backups keep the
+original verifier.
 
 On first initialization, missing implicit policy files located in owned PGDATA are
 created without replacing existing files. Once the initialization marker exists,
@@ -124,7 +122,8 @@ to 63 UTF-8 bytes; a split character currently fails with SQLSTATE `22021`.
 
 On Linux, physical follow and the backup wrapper use a helper linked with libpq
 17 or later. They use `PG_LIBPQ_HELPER` when set, then an installed sibling
-`bin/pg-libpq-helper`. Otherwise the shared resolver builds and reuses a private
+`bin/pg-libpq-helper`. The packaged helper from `build-client.sh` is next
+when `PG_CONFIG` is unset. Otherwise the shared resolver builds a private
 cache entry keyed by the helper source, compiler and PostgreSQL configuration.
 The cache is under `XDG_CACHE_HOME`, or `HOME/.cache`, or the account home from
 `getent` if `HOME` is unset. The fallback requires a compiler and `pg_config`;

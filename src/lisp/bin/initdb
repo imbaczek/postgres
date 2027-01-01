@@ -46,7 +46,10 @@ def publish(stage, target, identity):
 
 def scram_verifier(password):
     """Use libpq to build the offline verifier without connecting."""
-    pq = ctypes.CDLL("libpq.so.5")
+    library = Path(__file__).resolve().parents[1] / "libexec/pg-client/libpq.so.5"
+    if not library.is_file():
+        raise ValueError("SCRAM requires the checkout libpq. Run src/lisp/build-client.sh first.")
+    pq = ctypes.CDLL(str(library))
     pq.PQconnectStart.argtypes = [ctypes.c_char_p]
     pq.PQconnectStart.restype = ctypes.c_void_p
     pq.PQencryptPasswordConn.argtypes = [ctypes.c_void_p] + [ctypes.c_char_p] * 3

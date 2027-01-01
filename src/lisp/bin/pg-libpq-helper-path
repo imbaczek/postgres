@@ -12,6 +12,12 @@ if [ -f "$UTILITY_DIR/pg-libpq-helper" ] && [ -x "$UTILITY_DIR/pg-libpq-helper" 
     readlink -f -- "$UTILITY_DIR/pg-libpq-helper"
     exit 0
 fi
+CLIENT="$BASE/libexec/pg-client"
+if [ -z "${PG_CONFIG:-}" ] && [ -x "$CLIENT/pg-libpq-helper" ]; then
+    test -f "$CLIENT/libpq.so.5"
+    readlink -f -- "$CLIENT/pg-libpq-helper"
+    exit 0
+fi
 if [ "${1:-}" != --worker ]; then
     exec timeout --kill-after=2 60 "$0" --worker
 fi

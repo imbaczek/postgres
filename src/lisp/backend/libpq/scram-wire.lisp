@@ -63,10 +63,18 @@
   (pointer sb-alien:system-area-pointer))
 
 (defun ensure-scram-libpq ()
+  "Keep password normalization in step with initdb and the packaged client.
+SBCL resolves alien routines by global symbol name. An already loaded libpq
+could win even when loading the checkout library by its absolute path."
   (sb-thread:with-mutex (*scram-crypto-lock*)
     (unless *scram-libpq-loaded-p*
-      (sb-alien:load-shared-object "libpq.so.5")
-      (setf *scram-libpq-loaded-p* t))))
+      (when (sb-sys:find-foreign-symbol-address "PQencryptPasswordConn")
+        (ereport "55000" "a different libpq is already loaded in this image"))
+      (let ((path (asdf:system-relative-pathname "pg" "libexec/pg-client/libpq.so.5")))
+        (unless (probe-file path)
+          (ereport "58030" "SCRAM requires the checkout libpq; run src/lisp/build-client.sh"))
+        (sb-alien:load-shared-object path)
+        (setf *scram-libpq-loaded-p* t)))))
 
 (defun scram-decode-libpq-verifier (text)
   (let ((fields (uiop:split-string text :separator "$:")))

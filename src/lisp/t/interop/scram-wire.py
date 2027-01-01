@@ -12,18 +12,20 @@ import time
 
 OwnedLisp = runpy.run_path(str(Path(__file__).parents[1] / 'command-complete.py'))['OwnedLisp']
 LISP = Path(__file__).resolve().parents[2]
+PSQL = LISP / 'bin/psql'
+BOOTSTRAP = 'wire-\u00e0'
 
 
 def query(server, password, statement='SELECT 42', *, user='postgres', options=''):
     dsn = (f'host=127.0.0.1 port={server.port} user={user} dbname=postgres '
            'sslmode=disable connect_timeout=3')
     return subprocess.run(
-        ['psql', '-XAwqt', '-d', dsn, '-c', statement],
+        [PSQL, '-XAwqt', '-d', dsn, '-c', statement],
         env={**os.environ, 'PGPASSWORD': password, 'PGOPTIONS': options, 'LC_ALL': 'C'},
         capture_output=True, text=True, timeout=15)
 
 
-def check_saslprep(server, password, require_corrected):
+def check_saslprep(server, password):
     """Test upstream test_saslprep examples through role creation and real logins."""
     # Grant just the existing restricted SQL admission used by this fixture.
     user = 'normalization_fixture'
@@ -44,9 +46,9 @@ def check_saslprep(server, password, require_corrected):
     if maps.is_file():
         paths = {line.split(maxsplit=5)[-1] for line in maps.read_text().splitlines()
                  if '/libpq.so.' in line}
-        assert len(paths) == 1, paths
+        assert paths == {str((LISP / 'libexec/pg-client/libpq.so.5').resolve())}, paths
         print('scram-wire: verifier library', paths.pop(), flush=True)
-    print('scram-wire: client', subprocess.check_output(['psql', '--version'], text=True).strip(), flush=True)
+    print('scram-wire: client', subprocess.check_output([PSQL, '--version'], text=True).strip(), flush=True)
 
     # PostgreSQL uses the original input when SASLprep rejects a string.
     folded = {}
@@ -65,7 +67,7 @@ def check_saslprep(server, password, require_corrected):
     # The corrected order permits a + U+0340 and rejects U+FB1D on bidi grounds.
     corrected = folded['U+0340']
     assert corrected != folded['U+FB1D'], folded
-    if require_corrected and not corrected:
+    if not corrected:
         raise AssertionError('libpq lacks the SASLprep ordering change 16951c4ef81')
     print('scram-wire: SASLprep matched, 16951c4ef81 behavior =', corrected, flush=True)
 
@@ -134,10 +136,10 @@ def check_authentication_timeout(server):
         with peer.makefile('rb') as stream:
             read_sasl_request(peer, stream)
             assert stream.read(1) == b''
-    assert query(server, 'wire-fixture').returncode == 0
+    assert query(server, BOOTSTRAP).returncode == 0
 
 
-def start_and_check_login(server, password='wire-fixture'):
+def start_and_check_login(server, password=BOOTSTRAP):
     with (server.root / 'server.log').open('ab') as log:
         server.process = subprocess.Popen(
             [str(LISP / 'pg-lisp.sh'), '-D', str(server.data), '-p', str(server.port)],
@@ -153,7 +155,7 @@ def start_and_check_login(server, password='wire-fixture'):
         time.sleep(0.1)
 
 
-def check_backup_login(source, password='wire-fixture'):
+def check_backup_login(source, password=BOOTSTRAP):
     clone = OwnedLisp()
     try:
         dsn = f'host=127.0.0.1 port={source.port} user=postgres sslmode=disable'
@@ -177,15 +179,14 @@ def check_backup_login(source, password='wire-fixture'):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--require-corrected-saslprep', action='store_true',
-                        help='require the normalization order from PostgreSQL 16951c4ef81')
-    args = parser.parse_args()
+    parser.parse_args()
     if not __debug__:
         parser.error('enable assertions')
     server = OwnedLisp()
     try:
         password = server.root / 'pwfile'
-        password.write_text('wire-fixture\n')
+        # Older libpq rejects this combining character before normalization.
+        password.write_text('wire-a\u0340\n', encoding='utf-8')
         subprocess.run([str(LISP / 'bin/initdb'), '-D', str(server.data),
                         '--auth-host=scram-sha-256', '--pwfile', str(password)],
                        check=True, timeout=60)
@@ -194,14 +195,14 @@ def main():
             config.write('\nauthentication_timeout = 1s\n')
         verifier = server.data / 'global/pg_bootstrap_scram'
         assert verifier.stat().st_mode & 0o077 == 0
-        assert 'wire-fixture' not in verifier.read_text()
+        assert 'wire-' not in verifier.read_text()
 
         for attempt in range(2):
             start_and_check_login(server)
-            identity = query(server, 'wire-fixture', 'SELECT SYSTEM_USER, pg_catalog.system_user()')
+            identity = query(server, BOOTSTRAP, 'SELECT SYSTEM_USER, pg_catalog.system_user()')
             assert identity.returncode == 0, identity.stderr
             assert identity.stdout.strip() == 'scram-sha-256:postgres|scram-sha-256:postgres', identity
-            peer = query(server, 'wire-fixture',
+            peer = query(server, BOOTSTRAP,
                          'SELECT client_addr, client_port BETWEEN 1 AND 65535, backend_start <= query_start '
                          'FROM pg_stat_activity WHERE pid = pg_backend_pid()')
             assert peer.returncode == 0 and peer.stdout.strip() == '127.0.0.1|t|t', peer
@@ -211,21 +212,21 @@ def main():
             if attempt == 0:
                 check_authentication_timeout(server)
             else:
-                rolled_back = query(server, 'wire-fixture',
+                rolled_back = query(server, BOOTSTRAP,
                                     "BEGIN; ALTER ROLE postgres PASSWORD 'unused-fixture'; ROLLBACK")
                 assert rolled_back.returncode == 0, rolled_back.stderr
-                failed = query(server, 'wire-fixture',
+                failed = query(server, BOOTSTRAP,
                                "ALTER ROLE postgres PASSWORD 'unused-fixture'; SELECT 1/0")
                 assert failed.returncode != 0 and 'division by zero' in failed.stderr, failed
-                changed = query(server, 'wire-fixture', "ALTER ROLE postgres PASSWORD 'rotated-fixture'")
+                changed = query(server, BOOTSTRAP, "ALTER ROLE postgres PASSWORD 'rotated-fixture'")
                 assert changed.returncode == 0, changed.stderr
-                assert query(server, 'wire-fixture').returncode != 0
+                assert query(server, BOOTSTRAP).returncode != 0
                 assert query(server, 'rotated-fixture').returncode == 0
             server.stop()
         start_and_check_login(server, 'rotated-fixture')
-        check_saslprep(server, 'rotated-fixture', args.require_corrected_saslprep)
+        check_saslprep(server, 'rotated-fixture')
         check_language_grantor_login(server, 'rotated-fixture')
-        assert query(server, 'wire-fixture').returncode != 0
+        assert query(server, BOOTSTRAP).returncode != 0
         version = query(server, 'rotated-fixture',
                         "SELECT pg_catalog.pg_read_binary_file('PG_VERSION')")
         assert version.returncode == 0 and version.stdout.strip().startswith('\\x'), version

@@ -59,6 +59,7 @@ jobs:
             --prefix="$RUNNER_TEMP/pg-c"
           make -j"$(nproc)"
           make install
+          "$GITHUB_WORKSPACE/src/lisp/build-client.sh" "$RUNNER_TEMP/pg-c-build"
       - name: Compile pg-lisp before starting readiness timers
         shell: bash
         run: |
@@ -75,6 +76,10 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/pg-client-venv"
           "$RUNNER_TEMP/pg-client-venv/bin/python" -m pip install \
             'psycopg2-binary==2.9.11' 'psycopg[binary]==3.2.9'
+      - name: Check checkout libpq, native SCRAM and login scope
+        shell: bash
+        run: |
+          python3 src/lisp/t/interop/scram-wire.py 2>&1 | tee "$RUNNER_TEMP/pg-lisp-scram.log"
       - name: Check SQL metrics, local export and live probes
         shell: bash
         run: |

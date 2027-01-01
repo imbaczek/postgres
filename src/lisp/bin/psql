@@ -1,0 +1,9 @@
+#!/bin/sh
+# Use the same libpq as native password creation for this process only.
+set -eu
+CLIENT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P)/libexec/pg-client
+if [ ! -f "$CLIENT/libpq.so.5" ] || [ ! -x "$CLIENT/psql" ]; then
+    echo "psql: run src/lisp/build-client.sh first" >&2
+    exit 1
+fi
+LD_LIBRARY_PATH="$CLIENT${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" exec "$CLIENT/psql" "$@"
