@@ -177,6 +177,27 @@ Avoid drop helpers because they would change WAL deletion state on the source."
     (remhash name (database-tables database))
     (wal-atomic-write-bytes (catalog-path) (catalog-image-bytes))))
 
+(defun physical-test-toast-state (live reserved free)
+  "Inspect visible heap pointers and every indexed chunk ID, including dead
+tuples. Call only while this private server is idle."
+  (let* ((db (gethash "postgres" (catalog-databases *catalog*)))
+         (table (gethash "toast_probe" (database-tables db)))
+         (index (pg-toast-index-relfilenode (pg-class-toast table)))
+         (pointers nil))
+    (heapam-scan (pg-class-relfilenode table) (pg-class-columns table) (make-snapshot 0)
+                 (lambda (tuple)
+                   (let ((fields (htup-values tuple)))
+                     (push (list (aref fields 0) (heap-external-varlena-value-id (aref fields 1)))
+                           pointers))))
+    (assert (equal live (sort pointers #'< :key #'first)))
+    (call-with-btree-relation-read-lock
+     index
+     (lambda ()
+       (flet ((chunks (id)
+                (length (btree-prefix-entries-unlocked index (encode-index-key (list id) '(:oid))))))
+         (dolist (id reserved) (assert (> (chunks id) 1)))
+         (dolist (id free) (assert (zerop (chunks id)))))))))
+
 (defun physical-test-verify-source-xids (&key generation)
   (let ((source (sb-thread:with-mutex (*xid-lock*)
                   (let ((source (copy-tree (getf *physical-recovery-state* :source-xids))))

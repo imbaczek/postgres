@@ -375,6 +375,42 @@ def verify_storage(db):
     db("DROP TABLE IF EXISTS st,nosuchname")
 
 
+def competing_parent_indexes(port):
+    """CREATE INDEX must recheck the local candidate after ATTACH commits."""
+    links = ("SELECT child.relname,parent.relname FROM pg_inherits i "
+             "JOIN pg_class child ON child.oid=i.inhrelid JOIN pg_class parent ON parent.oid=i.inhparent "
+             "WHERE parent.relname IN ('pri_first','pri_next') ORDER BY 2")
+    results = {}
+    with ExitStack() as stack:
+        holder, waiter, observer = [stack.enter_context(closing(Connection(port))) for _ in range(3)]
+        pid = waiter.query("SELECT pg_backend_pid()")[0][0]
+        pool = stack.enter_context(ThreadPoolExecutor(max_workers=1))
+        for outcome in ("COMMIT", "ROLLBACK"):
+            holder.query("CREATE TABLE pri(k bigint,v int) PARTITION BY RANGE(k)")
+            holder.query("CREATE INDEX pri_first ON pri(v)")
+            holder.query("CREATE TABLE pri_child(v int,k bigint)")
+            holder.query("INSERT INTO pri_child VALUES (100,1),(200,2)")
+            holder.query("CREATE INDEX pri_local ON pri_child(v)")
+            [[original]] = holder.query("SELECT oid FROM pg_class WHERE relname='pri_local'")
+            holder.query("BEGIN")
+            holder.query("ALTER TABLE pri ATTACH PARTITION pri_child FOR VALUES FROM(0) TO(10)")
+            pending = pool.submit(waiter.observe, "CREATE INDEX pri_next ON pri(v)")
+            try:
+                wait_on_relation(observer, pid, pending, reader_held=True)
+            finally:
+                holder.query(outcome)
+            assert pending.result(5) == ("rows", [], [], ["CREATE INDEX"])
+            rows = observer.query(links)
+            assert rows == ([["pri_local", "pri_first"], ["pri_child_v_idx", "pri_next"]]
+                            if outcome == "COMMIT" else []), (outcome, rows)
+            assert observer.query("SELECT oid FROM pg_class WHERE relname='pri_local'") == [[original]]
+            if outcome == "ROLLBACK":
+                holder.query("DROP TABLE pri_child")
+            results[outcome] = rows
+            holder.query("DROP TABLE pri")
+    return results
+
+
 def verify_indexes(db):
     """Match unattached definitions, including through an attnum map."""
     db("CREATE TABLE ix(k bigint,v int) PARTITION BY RANGE(k)")
@@ -737,7 +773,8 @@ def main():
             verify_renames(db)
             verify_constraints(db)
             verify_temporal_copy(db)
-            for test in (same_session, attach_waiters, retained_scans, family_waiters, same_session_ddl, retained_moves):
+            for test in (same_session, attach_waiters, competing_parent_indexes, retained_scans,
+                         family_waiters, same_session_ddl, retained_moves):
                 expected = test(port)
                 actual = test(server.port)
                 for key, result in expected.items():

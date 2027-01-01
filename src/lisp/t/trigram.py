@@ -372,6 +372,58 @@ def cancel_spilling_scan(db):
     print("PASS cancellation during spilled sort and scalar error cleanup", flush=True)
 
 
+def old_snapshot_builds(db, port):
+    """Keep a heap cursor across changes to all three lossy index keys."""
+    from lossy_indexes import access_path
+    from parking_wire import explain_text
+
+    db("CREATE TABLE old_build(id int, v bigint, body jsonb, label text) WITH (autovacuum_enabled=false)")
+    db("""INSERT INTO old_build SELECT i,i,'{"common":1}'::jsonb,'filler'
+          FROM generate_series(1,8000) s(i)""")
+    db("""INSERT INTO old_build VALUES (9000,-10,'{"oldkey":1}','red-oldtoken'),
+                                       (9001,-11,'{"oldkey":2}','blue-oldtoken')""")
+    before = "SELECT id,v,body,label FROM old_build WHERE id>=9000 ORDER BY id"
+    with closing(Connection(port)) as reference, closing(Pair(db.server, reference)) as reader:
+        # Force the C heap as the first oracle. A broken HOT chain can keep
+        # its new index ineligible until the old snapshot has been released.
+        reference.query("SET enable_bitmapscan=off")
+        reference.query("SET enable_indexscan=off")
+        reader("BEGIN")
+        reader("DECLARE held CURSOR FOR " + before)
+        db("""UPDATE old_build SET v=-20,body='{"newkey":1}',label='red-newtoken' WHERE id=9000""")
+        db("DELETE FROM old_build WHERE id=9001")
+        db("""INSERT INTO old_build VALUES(9002,-21,'{"newkey":2}','blue-newtoken')""")
+        db("CREATE INDEX old_b ON old_build USING brin(v) WITH (pages_per_range=1)")
+        db("CREATE INDEX old_g ON old_build USING gin(body)")
+        db("CREATE INDEX old_t ON old_build USING gin(label gin_trgm_ops)")
+        db("ANALYZE old_build")
+        for held in (True, False):
+            for index, predicate, expected in (
+                ("old_b", "v=-10", []), ("old_b", "v=-20", [["9000"]]),
+                ("old_g", "body ? 'oldkey'", []), ("old_g", "body ? 'newkey'", [["9000"], ["9002"]]),
+                ("old_t", "label LIKE '%oldtoken%'", []),
+                ("old_t", "label LIKE '%newtoken%'", [["9000"], ["9002"]]),
+            ):
+                sql = "SELECT id FROM old_build WHERE " + predicate + " ORDER BY id"
+                access_path(reader.local, sql, index)
+                plan = explain_text(reference, "EXPLAIN (COSTS OFF) " + sql)
+                assert ("Seq Scan on old_build" if held else index) in plan, plan
+                assert reader(sql) == expected
+            if held:
+                db("VACUUM old_build")
+                assert reader("FETCH ALL FROM held") == [
+                    ["9000", "-10", '{"oldkey": 1}', "red-oldtoken"],
+                    ["9001", "-11", '{"oldkey": 2}', "blue-oldtoken"]]
+                reader("COMMIT")
+                reference.query("RESET enable_bitmapscan")
+                reference.query("RESET enable_indexscan")
+                reference.query("SET enable_seqscan=off")
+                db("VACUUM old_build")
+        print(f"PASS old snapshot across BRIN, JSONB GIN and trigram builds, {reader.count} reader statements",
+              flush=True)
+    db("DROP TABLE old_build")
+
+
 def lifecycle_checks(db, port):
     from lossy_indexes import suspended_scan
 
@@ -442,6 +494,7 @@ def main():
             scalar_checks(db)
             threshold_checks(db)
             index_checks(db)
+            old_snapshot_builds(db, port)
             lifecycle_checks(db, port)
             partition_checks(db)
             print(f"PASS {db.count} paired SQL statements", flush=True)

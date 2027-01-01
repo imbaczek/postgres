@@ -1,4 +1,4 @@
-"""Crash twice while a native standby applies destructive catalog changes."""
+"""Test restart and replay across destructive catalog, visibility and TOAST changes."""
 
 import argparse
 from contextlib import closing
@@ -275,6 +275,68 @@ def visibility_scenario(port):
               flush=True)
 
 
+def toast_scenario(port):
+    """Repeat an OID after deletion, abort, crash, replay and VACUUM."""
+    sql = "SELECT id,body FROM toast_probe ORDER BY id"
+    reset = "(sb-thread:with-mutex (*toast-value-id-lock*) (setf *toast-next-value-id* #xffffffff))"
+    with closing(Connection(port)) as reference, owned_server() as source, closing(Pair(source, reference)) as pair:
+        pair("CREATE TABLE toast_probe(id int PRIMARY KEY, body text) WITH (autovacuum_enabled=false)")
+        pair("ALTER TABLE toast_probe ALTER COLUMN body SET STORAGE EXTERNAL")
+
+        def insert(i):
+            pair(f"INSERT INTO toast_probe VALUES({i},'{i}{recovery['BODY']}')")
+
+        source.control(f'(load "{HOOKS}")')
+        source.control(reset)
+        insert(1)
+        source.control("(physical-test-toast-state '((1 #xffffffff)) '(#xffffffff) '(1 2))")
+        with recovery["backup"](source, "reserved") as standby:
+            standby.control(f'(load "{HOOKS}")')
+            standby.control("(physical-recovery-enable-streaming)")
+            pair("DELETE FROM toast_probe WHERE id=1")
+            source.control(reset)
+            pair("BEGIN")
+            insert(2)
+            pair("ROLLBACK")
+            # A committed neighbor publishes the page containing aborted chunks.
+            source.control(reset)
+            insert(3)
+            state = "(physical-test-toast-state '((3 2)) '(#xffffffff 1 2) '(3))"
+            source.control(state)
+            pair.local.close()
+            process = source.process
+            source.stop(immediate=True)
+            assert process.returncode == -signal.SIGKILL
+            source.start()
+            source.control(f'(load "{HOOKS}")')
+            source.control(state)
+            pair.local = Connection(source.port)
+            source.control(reset)
+            insert(4)
+            expected = pair(sql)
+            target = receive(source, standby)
+            standby.control("(physical-recovery-replay)")
+            for server in (source, standby):
+                server.control("(physical-test-toast-state '((3 2) (4 3)) '(#xffffffff 1 2 3) '(4))")
+            with closing(Connection(standby.port)) as reader:
+                assert reader.query("SELECT pg_last_wal_replay_lsn()::text") == [[target]]
+                assert reader.query(sql) == expected
+            pair("VACUUM FREEZE toast_probe")
+            source.control("(physical-test-toast-state '((3 2) (4 3)) '(2 3) '(#xffffffff 1))")
+            source.control(reset)
+            insert(5)
+            insert(6)
+            target = receive(source, standby)
+            standby.stop(immediate=True)
+            check_standby(standby, target, [pair(sql)], [sql])
+            for server in (source, standby):
+                server.control("(physical-test-toast-state '((3 2) (4 3) (5 #xffffffff) (6 1)) "
+                               "'(#xffffffff 1 2 3) '(4))")
+        pair("DROP TABLE toast_probe")
+        print(f"PASS deleted and aborted TOAST IDs through crash, replay, reuse and {pair.count} paired statements",
+              flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--postgres-bin", type=Path, required=True)
@@ -283,6 +345,7 @@ def main():
         parser.error("checks require Python assertions")
     with c_server(args.postgres_bin.resolve()) as port:
         visibility_scenario(port)
+        toast_scenario(port)
         for cut in ("after-redo", "after-progress"):
             reset_scenario(port, cut)
         for cut in CUTS:
