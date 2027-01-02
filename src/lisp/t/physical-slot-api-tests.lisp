@@ -26,6 +26,8 @@
           (pg::*wal-segment-namespace* :timeline)
           (pg::*backend* (pg::make-backend :pid 1234)))
       (declare (special pg::*max-replication-slots*))
+      (setf (gethash "postgres" (pg::catalog-databases pg::*catalog*))
+            (pg::make-database :name "postgres" :oid 5))
       (pg::wal-ensure-directory-durable (pg::wal-replication-slot-directory))
       (funcall function root))))
 
