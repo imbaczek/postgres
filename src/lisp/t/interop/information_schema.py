@@ -199,8 +199,30 @@ def check_relation_lookups(peers, run):
     run("DROP TABLE reflect_staged")
 
 
+def check_duplicate_names(run):
+    # The SQL standard assumes constraint names are unique in each schema.
+    # PostgreSQL permits the same user-supplied name on different tables.
+    run("BEGIN")
+    run("CREATE TABLE fk_target(k int PRIMARY KEY)")
+    for table, rule in (("fk_first", "CASCADE"), ("fk_second", "RESTRICT")):
+        run(f"CREATE TABLE {table}(k int, CONSTRAINT same_key FOREIGN KEY(k) "
+            f"REFERENCES fk_target(k) ON DELETE {rule})")
+    assert run("SELECT delete_rule FROM information_schema.referential_constraints "
+               "WHERE constraint_name='same_key' ORDER BY delete_rule") == [["CASCADE"], ["RESTRICT"]]
+    assert run("SELECT conrelid::regclass::text,confdeltype FROM pg_constraint "
+               "WHERE conname='same_key' ORDER BY 1") == [["fk_first", "c"], ["fk_second", "r"]]
+    assert run("""SELECT t.table_name,k.column_name FROM information_schema.table_constraints t
+                  JOIN information_schema.key_column_usage k
+                    ON t.table_catalog=k.table_catalog AND t.table_schema=k.table_schema
+                   AND t.table_name=k.table_name AND t.constraint_catalog=k.constraint_catalog
+                   AND t.constraint_schema=k.constraint_schema AND t.constraint_name=k.constraint_name
+                 WHERE t.constraint_name='same_key' ORDER BY 1""") == [["fk_first", "k"], ["fk_second", "k"]]
+    run("ROLLBACK")
+
+
 def check(peers):
     run = partial(paired_statement, peers)
+    check_duplicate_names(run)
     check_schemas(run)
     run("CREATE SEQUENCE reflect_seq START 11 INCREMENT 3")
     run("""CREATE TABLE reflect_base(

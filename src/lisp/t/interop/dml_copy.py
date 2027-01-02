@@ -355,9 +355,31 @@ def check_index_errors(peers):
     assert paired(peers, "SELECT * FROM copy_leaf ORDER BY k") == [["abc", "1"], ["abc", "2"]]
 
 
+def check_stop(peers):
+    target = "COPY import_copy(id,s) FROM STDIN"
+    for fmt, sep, verbosity in (("text", b"\t", "silent"), ("csv", b",", "verbose")):
+        sql = target + f" (FORMAT {fmt}, ON_ERROR STOP, LOG_VERBOSITY {verbosity})"
+        paired(peers, "BEGIN")
+        paired(peers, "SAVEPOINT before_copy")
+        data = b"41,added\nbad,failed\n42,unseen\n".replace(b",", sep)
+        compare(peers, sql, data, step=1, error="22P02")
+        paired(peers, "ROLLBACK TO before_copy")
+        assert paired(peers, "SELECT id FROM import_copy WHERE id>=41") == []
+        compare(peers, sql, b"41,ok\n".replace(b",", sep), step=1)
+        assert paired(peers, "SELECT id,s FROM import_copy WHERE id>=41") == [["41", "ok"]]
+        paired(peers, "ROLLBACK")
+    compare(peers, target + " (ON_ERROR STOP, REJECT_LIMIT 1)", error="22023")
+    compare(peers, "COPY import_copy TO STDOUT (ON_ERROR STOP)", error="22023")
+    for mode in ("IGNORE", "SET_NULL"):
+        # An unsupported policy must fail before asking the client for data.
+        frames = transfer(peers[1], target + f" (ON_ERROR {mode})")
+        assert frames == [(b"E", "0A000"), (b"Z", b"I")], frames
+
+
 def check(peers):
     check_exports(peers)
     check_imports(peers)
+    check_stop(peers)
     check_defaults(peers)
     check_column_lists(peers)
     check_errors(peers)
