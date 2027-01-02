@@ -2,7 +2,8 @@
 
 Use a separate invocation per workload. The servers own fresh data directories.
 Each JSON line records one measurement. Pair by (case, sample) across phases.
-Sample 0 warms the case. See BENCHMARKING-compatibility.md for setup and limits.
+Sample 0 warms the case. Use --skip-allocation for timing and RSS. See
+BENCHMARKING-compatibility.md for setup and limits.
 """
 
 import argparse
@@ -22,6 +23,7 @@ from struct import pack
 HERE = Path(__file__).resolve().parent
 support = runpy.run_path(str(HERE / "view-performance.py"))
 fk = support["support"]
+from control_client import ControlClient
 from dml_copy import HEADER, TRAILER, binary_row, transfer
 
 
@@ -30,12 +32,13 @@ class Peer:
     phase: str
     db: object
     pid: int
-    server: object
+    counters: ControlClient | None
     ready: int
 
     def measure(self, sample, label, work):
-        fk["measure"](self.db, self.pid, self.server, sample, label, self.phase, work, True,
-                      capture_gc=True, capture_wal=True, ready_rss_kib=self.ready,
+        capture = not args.skip_allocation
+        fk["measure"](self.db, self.pid, self.counters, sample, label, self.phase, work, capture,
+                      capture_gc=capture, capture_wal=True, ready_rss_kib=self.ready,
                       workload=args.workload)
 
 
@@ -58,11 +61,14 @@ def start(stack, phase, factory=None):
             except ProcessLookupError:
                 pass  # The startup connection may already have exited.
     assert db.query("SHOW autovacuum") == [["off"]]
-    if server:
-        server.control("(sb-ext:gc :full t)")
+    # Each snapshot needs just one reply. Avoid launching a control image
+    # for every sample, including when driving a historical server.
+    counters = ControlClient(server.control_socket) if server else None
+    if counters:
+        counters.control("(sb-ext:gc :full t)")
     # Reset VmHWM once, after startup. Peaks accumulate across the workload.
     Path(f"/proc/{pid}/clear_refs").write_text("5")
-    return Peer(phase, db, pid, server, fk["rss_status"](pid)[1])
+    return Peer(phase, db, pid, counters, fk["rss_status"](pid)[1])
 
 
 def targets(peers, new=False):
@@ -371,6 +377,8 @@ def options():
     base.add_argument("--p35", type=Path, help="trusted P35 src/lisp tree, skip its unsupported SQL")
     parser.add_argument("--server-cpu", type=int, help="pin Lisp servers and C backend to one Linux CPU")
     parser.add_argument("--trial-first", action="store_true", help="reverse Lisp startup order")
+    parser.add_argument("--skip-allocation", action="store_true",
+                        help="omit control probes after readiness for timing and RSS comparisons")
     parser.add_argument("--samples", type=int, help="measured pairs in addition to the warmup")
     parser.add_argument("--extra-databases", type=int, default=0, help="extra databases for lookup tests")
     parser.add_argument("--upsert-rows", type=int, choices=(1024, 4096, 16384), help="rows per upsert case")
