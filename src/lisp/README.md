@@ -11,6 +11,7 @@ The [backend guide](MODULES.md) follows SELECT, index construction and
 VACUUM through the source and explains where each resource is owned.
 The [compatibility matrix](COMPATIBILITY.md) compares the native backend with
 the PostgreSQL manual and links individual features to checks and source.
+See the [ranked roadmap](TODO-compatibility.md) for what changed and what comes next.
 
 ## Requirements
 
@@ -26,6 +27,21 @@ the PostgreSQL manual and links individual features to checks and source.
 cd src/lisp
 ./pg-lisp.sh -p 5439 -D /tmp/pgdata
 ```
+
+In a second shell, connect to `postgres` as `postgres` first. A new cluster
+also contains `template0` and `template1`. An unknown database name gets
+SQLSTATE `3D000`. Create a database explicitly before pointing a client at it.
+
+```sh
+psql -h 127.0.0.1 -p 5439 -U postgres -d postgres -c 'CREATE DATABASE app'
+psql -h 127.0.0.1 -p 5439 -U postgres -d app -c 'SELECT current_database()'
+```
+
+Run `CREATE DATABASE` and `DROP DATABASE [IF EXISTS]` as standalone commands
+outside a transaction. The bootstrap role can create UTF8 databases using
+an empty, idle template and the native C locale. DROP protects the current
+database, templates, `postgres`, other users of the database, and persistent
+logical replication state. There is no FORCE or ALTER DATABASE support.
 
 For a preloaded startup using the same SBCL executable and source tree,
 build an image and select it explicitly at launch.
@@ -926,7 +942,7 @@ ALTER TABLE t ALTER COLUMN a DROP DEFAULT;
 ALTER TABLE t ADD CONSTRAINT positive CHECK (a > 0) [NOT VALID];
 ALTER TABLE t VALIDATE CONSTRAINT positive;
 ALTER TABLE t RENAME CONSTRAINT old_name TO new_name;
-ALTER TABLE t DROP CONSTRAINT name;     -- CHECK, UNIQUE and PRIMARY KEY constraints
+ALTER TABLE t DROP CONSTRAINT name;     -- CHECK, UNIQUE, PRIMARY KEY and FOREIGN KEY constraints
 ALTER TABLE t DROP CONSTRAINT old_name,
   ADD CONSTRAINT new_name PRIMARY KEY USING INDEX index_name;
 ```
@@ -952,7 +968,18 @@ predicate evaluates to TRUE. The planner uses expression equality when the
 resolved key matches and the query implies the predicate. The implication
 checks cover matching conjuncts, proven non-NULL values and same-type bounds.
 Targetless `ON CONFLICT DO NOTHING` honors qualifying unique expression and
-partial indexes. Explicit arbiter inference supports unconditional plain keys.
+partial indexes. Explicit conflict targets can infer those indexes too.
+The target must identify the unique key expressions and imply the index
+predicate. Explicit collation and operator class restrictions must match.
+An inference predicate selects the index. It does not filter incoming rows.
+
+```sql
+CREATE TABLE contacts (email text, active boolean, visits int);
+CREATE UNIQUE INDEX live_email ON contacts (lower(email)) WHERE active;
+INSERT INTO contacts VALUES ('A@example.org', true, 1)
+  ON CONFLICT (lower(email)) WHERE active
+  DO UPDATE SET visits = contacts.visits + 1;
+```
 
 Concurrent index DDL runs as a standalone command. Concurrent drop accepts a
 single index with no owning constraint. Readers and writers can use the heap
@@ -985,6 +1012,31 @@ Schema publication also waits for existing exported-snapshot and repeatable-read
 schema leases. Intermediate index states appear in `pg_index` through
 `indisvalid`, `indisready`, and `indislive`.
 
+Use [information_schema](compatibility.html#id=infoschema-schema) to
+discover visible tables, columns, defaults and keys. Join
+`table_constraints` and `key_column_usage` on both the constraint and
+table identifiers. Use `position_in_unique_constraint` to map reordered
+foreign keys. `referential_constraints` identifies the foreign key by
+catalog, schema and constraint name. If two tables in a schema use the
+same name, use `pg_constraint.conrelid` to distinguish them. A bare
+unique index has no unique constraint name.
+
+`ALTER TABLE` can drop a foreign key and add its replacement in one
+statement. Failed validation leaves the old relationship in force.
+
+[SQLAlchemy and Django](t/interop/CLIENT-CAPABILITIES.md#orm-checks) can
+inspect the tested relationships, create tables with explicit integer keys
+and upsert rows. Supply the key explicitly. SERIAL and identity columns are
+unavailable. The catalog exposes index positions through `indkey`,
+`indoption`, `generate_subscripts` and multi-array `unnest` in FROM.
+
+Client [COPY](compatibility.html#id=sql-copy) handles text, CSV and binary
+on STDIN and STDOUT. COPY TO can also write JSON, with optional FORCE_ARRAY.
+For CSV, use HEADER MATCH to check the selected column names in order.
+Text and CSV support NULL, input DEFAULT and one-byte delimiters.
+Only UTF8 and ON_ERROR STOP are supported. Server files, PROGRAM, WHERE
+and FREEZE are unavailable.
+
 DML:
 
 ```sql
@@ -994,8 +1046,8 @@ SELECT expr [AS alias], ... | * FROM t [AS alias]
   [WHERE e] [ORDER BY col [ASC|DESC] [, ...]] [LIMIT n];
 EXPLAIN SELECT ...;                     -- reports scans or a Nested Loop join
 INSERT INTO t [AS alias] [(cols)] {VALUES (...)[, (...)] | SELECT ... | DEFAULT VALUES}
-  [ON CONFLICT [(cols) | ON CONSTRAINT name] DO NOTHING
-   | ON CONFLICT {(cols) | ON CONSTRAINT name} DO UPDATE SET col = expr [, ...] [WHERE e]]
+  [ON CONFLICT [(keys) [WHERE predicate] | ON CONSTRAINT name] DO NOTHING
+   | ON CONFLICT {(keys) [WHERE predicate] | ON CONSTRAINT name} DO UPDATE SET col = expr [, ...] [WHERE e]]
   [RETURNING expr, ... | *];
 UPDATE t [AS alias] SET col = expr [, ...] [FROM source [, ...]]
   [WHERE e] [RETURNING expr, ... | *];
@@ -1352,9 +1404,11 @@ These event limits do not guarantee that a value of that size will fit.
 
 Logical capture keeps encoded events in memory until their cumulative size
 exceeds 4 MiB, then spills all events to a transaction-owned temporary file.
-For each change, capture first counts encoded bytes and computes a checksum;
-when the threshold would be exceeded, a second encoding pass writes directly
-to the file. String encoding uses bounded UTF-8 blocks. JSONB capture counts
+Capture measures and checksums each change. For an event up to 1 KiB it
+keeps the bytes from that pass. For larger events it encodes again into an
+exact-size buffer or directly into the spill file, checking the byte count
+and checksum against the first pass. String encoding uses bounded UTF-8
+blocks. JSONB capture counts
 and emits its canonical text in bounded UTF-8 blocks without constructing a
 complete output string; the normalized JSONB value itself remains in memory.
 The spool has its own quota using the `--temp-file-limit-bytes` setting,
@@ -1442,9 +1496,9 @@ Extension table definitions and supported DDL cover the SQL subset listed
 above. Initial bootstrap mirrors supported schema objects in `public`; `--table`
 selects which tables have rows copied and whose row changes are applied. DDL and
 sequence events are database-wide and are applied independently of that table
-allowlist. Publication row filters, cascading replication origins,
-cascading-loop prevention, arbitrary DDL, and unsupported types or storage
-features are not implemented. The wire stream uses pgoutput row messages plus
+allowlist. Extension mode ignores publication row filters. Cascading replication
+origins, loop prevention, arbitrary DDL and unsupported types or storage features
+remain outside its scope. The wire stream uses pgoutput row messages plus
 the v2 `Message` form for the worker's DDL and sequence events; those custom
 events require the bundled subscriber. A single catalog event must fit within
 one WAL segment.
@@ -1468,8 +1522,13 @@ handoff. Target effects and source progress commit together before feedback.
 `--slot` identifies the target subscription; standard mode records a random
 owned source slot and durable creating/copying/ready state for crash recovery.
 Ready subscriptions resume without resetting target data.
-If the source publication later sends a relation outside the validated table
-list, the standard worker stops before applying its rows.
+
+[Publication row filters](REPLICATION-COMPATIBILITY.md#publication-row-filters)
+apply during standard initial copy and streaming. For example, with
+`WHERE (id > 0)`, a key change from -1 to 3 sends an INSERT. Changing it
+back sends a DELETE. The bundled standard worker accepts a restricted set of
+primary-key predicates. It stops on detected changes to publication membership
+or filters. Keep the publication fixed for the life of the subscription.
 
 Standard mode uses explicit publication table lists and the bundled subscriber
 requests text tuples, with streaming, binary, two-phase, and failover options
@@ -2334,9 +2393,9 @@ recorded in [`vendor/swank/README.md`](vendor/swank/README.md).
 - Native WAL archiving, streaming recovery, and promotion have the scope
   described in [PHYSICAL-HA.md](PHYSICAL-HA.md). The complete PostgreSQL
   replication protocol and arbitrary point-in-time recovery remain unsupported.
-  The `pg-lisp` logical subscriber supports only the documented SQL subset, source-side supported DDL and sequence state, and an explicit table
-  allowlist; it does not implement publication selection or filters, replication
-  origins, or conflict handling. The WAL layer supports persistent replication
+  The standard logical subscriber handles a restricted publication and filter
+  set. The private extension uses an explicit table allowlist with database-wide
+  DDL and sequence state. Neither worker resolves conflicts or prevents loops. The WAL layer supports persistent replication
   slots with restart/consistent LSNs, confirmed-flush acknowledgments, and
   `pg_catalog.pg_replication_slots` diagnostics. Slots that exceed the configured
   per-slot WAL-retention cap are durably marked lost at checkpoint so recycling

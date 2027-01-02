@@ -6,6 +6,92 @@ barriers. Final acceptance audit and complete-diff review are complete.
 Assessment baseline: repository commit
 `9c0909b34939f2d5a37b82b9d1efc8b08e310252` (2026-10-24).
 
+## Publication row filters
+
+The [current matrix](compatibility.html#id=logical-replication-row-filter)
+supersedes the filter exclusions in the original checkpoints below. The
+private extension still uses its own table allowlist. Publication filters
+have no effect on that stream.
+
+For standard `pgoutput`, consider an ordinary table with primary key `id`.
+
+```sql
+CREATE PUBLICATION positive FOR TABLE items WHERE (id > 0);
+SELECT tablename, rowfilter FROM pg_publication_tables WHERE pubname = 'positive';
+```
+
+A filter selects a row only when it evaluates to true. For each original
+action, the publisher takes the union of the requested publications.
+An unfiltered member includes every row for that action. UPDATE checks
+each image independently, even if different publications match the two
+images.
+
+| Old row matches | New row matches | Message |
+| --- | --- | --- |
+| No | No | None |
+| No | Yes | INSERT with the complete new row |
+| Yes | No | DELETE with the old identity |
+| Yes | Yes | UPDATE |
+
+TRUNCATE ignores the predicate. A publication that sends UPDATE or DELETE
+must restrict its filter to replica identity columns for those operations.
+An INSERT-only publication can use other columns. A unique index used
+internally by the extension does not become a standard primary key.
+
+The native writer records the applicable membership and per-image results
+with the change. The sender can therefore replay earlier changes after ALTER
+or a restart. It reports evaluation errors only when the requested stream
+reaches that predicate. The order of predicates still matters when an earlier
+match can short-circuit an error. See
+[the C publisher](../backend/replication/pgoutput/pgoutput.c),
+[the capture path](backend/replication/logical-capture-row.lisp) and
+[the native sender](backend/replication/standard-selection.lisp).
+
+### Bundled standard subscriber
+
+Use one publication, all four row and truncate actions, explicit ordinary
+tables in `public`, complete columns and matching primary keys. For a filtered
+initial copy, the [worker](backend/replication/standard-publication.lisp)
+rebuilds a bounded predicate from key names, quoted constants, comparisons,
+Boolean and NULL tests, and selected casts, remainder and membership tests.
+It rejects unsupported expressions before resetting the target. Each copy
+uses the exported snapshot and the same filter as the stream.
+
+Keep the publication fixed. The worker saves a signature of the copy
+queries and checks publication, relation and membership OIDs against the
+publisher before committing streamed progress. Replacing a predicate and
+restoring it changes the membership OID. On a mismatch or a failed check,
+the worker stops without committing that transaction. A change to the set
+of selected rows requires a fresh copy. These checks do not lock publisher
+DDL or backfill rows selected by an edited filter.
+
+The [eight-stream comparison](t/interop/publication_stream.py) checks message
+contents and transaction boundaries after restart, including unions, errors
+and key changes. [The two C-peer runs](t/logical-interop.sh) check filtered
+copy, entering and leaving the set, a large external value on the native
+publisher and rejection of changed or reverted filters by the bundled worker.
+
+### Unchanged external values
+
+An UPDATE that enters a filter must supply a complete INSERT. An unchanged
+out-of-line field normally travels as a one-byte `u` marker on UPDATE.
+On INSERT there is no previous row from which to retrieve it.
+
+In this checkout the C publisher sent `u` when only the key changed and a
+17,000-byte external value entered the filter with it. The bundled worker
+rejected the incomplete INSERT and rolled back the whole transaction
+without advancing its LSN. Changing the value too sent the full field.
+
+In a separate C-to-C experiment, the C subscriber stored NULL in the
+nullable field. With pg-lisp publishing to C, the subscriber retained all
+17,000 bytes. Treat this as a replication limit when using this C source
+as publisher.
+
+[The wire test](t/logical-interop.sh) checks the C tuple on an independent
+slot and verifies that the bundled worker retains the previous target state.
+See [logicalrep_write_tuple](../backend/replication/logical/proto.c) for how
+the C sender writes the marker.
+
 ## Milestone and reference version
 
 Make the supported logical replication subset interoperate in both directions:

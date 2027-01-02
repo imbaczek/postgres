@@ -2,6 +2,13 @@
 
 [Active TODO](TODO.md) · [Completed development work](COMPLETED.md)
 
+## P36 application compatibility
+
+The [seven workload comparisons](BENCHMARKING-compatibility.md) cover
+upserts, foreign keys, COPY, reflection, database lookup, publishing changes
+and aggregates. They include the cost of retaining row locks over large
+batches and of advancing a moving window.
+
 ## P33 backend refactor
 
 The [paired results](BENCHMARKING-refactor.md) compare P32 and P33 on

@@ -196,9 +196,23 @@ def check_summary(data, features, index):
     gucs = Counter(r["status"] for r in features if r["area"] == "Configuration")
     assert (f"SHOW recognized {gucs['F'] + gucs['P'] + gucs['S']} of {sum(gucs.values())} settings, "
             f"including {gucs['S']} stubs.") in text
-    missing = sum(r["area"] == "Information schema" and r["status"] == "M" for r in features)
-    assert missing == sum(r["area"] == "Information schema" for r in features)
-    assert f"All {missing} documented information schema views failed lookup." in text
+    views = [r for r in features if r["area"] == "Information schema"]
+    available = sum(r["status"] in ("F", "P") for r in views)
+    assert f"{available} of {len(views)} documented information schema views are queryable." in text
+    for view in views:
+        # A successful lookup is necessary but does not establish row parity.
+        key = view["id"]
+        name = view["name"]
+        assert key in view["check"], key
+        query, descriptor, kind, _ = data["checks"][key]
+        assert kind == "SQL" and query == f"SELECT * FROM {name} LIMIT 0", key
+        if view["status"] in ("F", "P"):
+            assert descriptor.startswith("Matched "), key
+            count = key + ".n"
+            assert count in view["check"] and data["checks"][count][0] == f"SELECT count(*) FROM {name}", key
+            examples = (data["checks"][k] for k in view["check"] if k not in (key, count))
+            assert any(kind == "SQL" and name in query and result.startswith("Matched text rows")
+                       and "(0 rows)" not in result for query, result, kind, _ in examples), key
 
 
 def check_index_links(data, features, ids):
@@ -208,7 +222,8 @@ def check_index_links(data, features, ids):
     choices = {"view": STATES, "area": {r["area"] for r in features}, "id": ids,
                "chapter": {k for k, v in outline.items() if not v[0]}, "section": outline}
     readme = (LISP / "README.md").read_text(encoding="utf-8")
-    for query in re.findall(r"\]\(compatibility\.html#([^)]+)\)", index + readme):
+    roadmap = (LISP / "TODO-compatibility.md").read_text(encoding="utf-8")
+    for query in re.findall(r"\]\(compatibility\.html#([^)]+)\)", index + readme + roadmap):
         params = parse_qs(query, strict_parsing=True, keep_blank_values=True)
         for key, values in params.items():
             assert len(values) == 1 and values[0] in choices[key], query

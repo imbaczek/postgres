@@ -21,6 +21,10 @@ The reference is the C implementation in this checkout (`20devel`), revision
 the harness prints both revisions, versions, executable hashes, and observed
 protocol versions.
 
+Standard replication now supports a subset of
+[publication row filters](REPLICATION-COMPATIBILITY.md#publication-row-filters)
+during initial copy and streaming. The private extension does not use them.
+
 The original milestones below describe the pg-lisp extension path. A separate
 standard `pgoutput` sender and `--mode standard` subscriber now implement the
 bounded C-peer subset. Ordinary Message framing, native TRUNCATE, N-only UPDATE,
@@ -392,8 +396,8 @@ compatibility rules in `src/test/subscription/t/008_diff_schema.pl`.
   transaction blocks is rejected by the SQL server. Sequence support covers
   int8 increment/start/min/max bounds, restart, and `nextval`/`currval`/`setval`;
   sequence values remain nontransactional as in `sequence.c`.
-- The worker does not implement PostgreSQL publication selection or row filters;
-  publication catalog objects do not control this stream. It does not track
+- The extension worker uses its table allowlist. Publication catalog objects
+  and their row filters do not control this stream. It does not track
   replication origins or prevent loops in cascaded replication. Arbitrary DDL,
   unsupported types/storage, large objects, TOAST values beyond the supported
   type and replication size limits, partition routing,
@@ -538,8 +542,8 @@ Previously reported validation (not rerun for the compatibility assessment):
   blocked sender termination, and slot reseeding.
 
 
-The tests exercise transaction visibility, snapshot handoff, and acknowledgment
-ordering within the pg-lisp subset, with C source as a design reference. They
-do not establish C-peer interoperability; some codec expectations share the
-implementation's framing mistake. Independent C-backed fixtures and both live
-replication directions are required by the next milestone.
+These original extension tests exercise transaction visibility, snapshot
+handoff and acknowledgment ordering between pg-lisp servers. At that stage
+the codec tests shared a framing mistake with the implementation. The later
+[C interoperability milestone](REPLICATION-COMPATIBILITY.md) added independent
+C fixtures and tested both live replication directions.

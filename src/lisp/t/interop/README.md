@@ -43,6 +43,36 @@ produce interior feedback. `../logical-mixed-mode.sh` verifies standard metadata
 survives extension bootstrap and DDL on the same target. See the main
 compatibility document for their commands, semantics and review evidence.
 
+## Paired application compatibility
+
+From the repository root, set `PG_C_BINDIR` to an absolute path to this
+checkout's C installation and run `src/lisp/t/dml.sh`. The driver starts
+disposable C and native servers. It compares field descriptors, rows, tags,
+SQLSTATEs and protocol messages where applicable.
+
+| Area | Paired checks |
+| --- | --- |
+| Conflict targets | [Collations, operator classes, predicate proofs, Bind and restart](dml_arbiters.py) and [lock lifetime across savepoints](dml_concurrency.py) |
+| Foreign keys | [DROP, replacement, rollback and restart](dml_foreign_keys.py) |
+| COPY | [Text, CSV, binary and JSON frames, split input and failed batches](dml_copy.py) |
+| Reflection | [Information schema columns, keys, arrays, visibility and view limits](information_schema.py) |
+| Driver metadata | [Qualified fields, index vectors, parallel unnest, subscripts, sequence lookup and Boolean aggregates](driver_metadata.py) |
+| Database lifecycle | [Bootstrap identities, startup errors, DDL and reuse](database_ddl.py) |
+| Publication filters | [Catalog and DML](publication_filters.py) and [pgoutput after restart](publication_stream.py) |
+
+The [client capability suite](CLIENT-CAPABILITIES.md) also exercises these
+paths through Psycopg 2 and 3. Its [application tests](client_workflows.py)
+round-trip CSV through binary COPY and run a migration that discovers columns,
+upserts a case-insensitive key and replaces a foreign key. The optional
+[ORM checks](CLIENT-CAPABILITIES.md#orm-checks) exercise SQLAlchemy and
+Django directly, including the remaining SERIAL and identity failures.
+
+For initial copy and streaming in both directions, run
+`src/lisp/t/logical-interop.sh both` with `C_PG_BINDIR` and `C_PG_REVISION`
+set to the C installation and its matching revision. The
+[replication notes](../../REPLICATION-COMPATIBILITY.md#publication-row-filters)
+describe the supported combinations.
+
 ## Running
 
 Run `python3 t/interop/ddl-publication.py SQL_PORT CONTROL_SOCKET` from
